@@ -1,5 +1,6 @@
 import js from "@eslint/js";
 import tseslint from "typescript-eslint";
+import chronographPlugin from "@chronograph/eslint-plugin";
 
 export default tseslint.config(
   {
@@ -21,5 +22,13 @@ export default tseslint.config(
       ],
     },
   },
-  // Phase 2 adds @chronograph/eslint-plugin rules scoped to **/*.workflow.ts
+  {
+    files: ["**/*.workflow.ts"],
+    plugins: {
+      chronograph: chronographPlugin,
+    },
+    rules: {
+      "chronograph/no-nondeterministic-workflow-api": "error",
+    },
+  },
 );
