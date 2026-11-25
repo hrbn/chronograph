@@ -18,6 +18,7 @@ export interface WakeupHint {
   queueName: string;
   queueMode: QueueMode;
   taskType: TaskType;
+  runId?: string;
 }
 
 export async function enqueueCoalescedWorkflowTurn(
@@ -300,7 +301,7 @@ export async function completeActivityTask(
   client: pg.PoolClient,
   taskId: string,
   req: CompleteActivityRequest,
-): Promise<{ ok: boolean; conflict?: "FENCE_MISMATCH"; wakeups: WakeupHint[] }> {
+): Promise<{ ok: boolean; conflict?: "FENCE_MISMATCH"; wakeups: WakeupHint[]; runId?: string; lastSeq?: number }> {
   // Unlocked lookup of run_id first so we lock workflow_runs (#1) before task_queue (#5)
   const taskMeta = await client.query<{ run_id: string }>(
     "SELECT run_id FROM chronograph.task_queue WHERE id = $1",
@@ -391,7 +392,7 @@ export async function completeActivityTask(
     }
   }
 
-  return { ok: true, wakeups };
+  return { ok: true, wakeups, runId: run.id, lastSeq: nextSeq };
 }
 
 /**
@@ -410,6 +411,8 @@ export async function completeWorkflowTurn(
   ok: boolean;
   conflict?: "FENCE_MISMATCH" | "STALE_HISTORY";
   nextRunId?: string;
+  runId?: string;
+  lastSeq?: number;
   wakeups: WakeupHint[];
 }> {
   const taskMeta = await client.query<{ run_id: string }>(
@@ -883,6 +886,8 @@ export async function completeWorkflowTurn(
   return {
     ok: true,
     ...(nextRunId !== undefined ? { nextRunId } : {}),
+    runId: run.id,
+    lastSeq: seq,
     wakeups,
   };
 }

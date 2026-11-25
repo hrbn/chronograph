@@ -127,6 +127,10 @@ describe("Control Plane HA Scheduler (PostgreSQL 17)", () => {
     ]);
 
     expect(sweepRes.candidateCount).toBeGreaterThanOrEqual(0);
+    // If SKIP LOCKED deferred the row while resolveApprovalDecision held the run lock, next tick fires it cleanly
+    if (!approveRes.ok && sweepRes.firedCount === 0) {
+      await timerSweeper.runOnce();
+    }
     const events = await withTenantTx(apiPool, tenantId, (c) => listRunEvents(c, runId));
     const terminalApprovalEvents = events.filter(
       (e) => e.eventType === "APPROVAL_RESOLVED" || e.eventType === "APPROVAL_EXPIRED",

@@ -1,4 +1,3 @@
-import { EventEmitter } from "node:events";
 import type { FastifyInstance } from "fastify";
 import type pg from "pg";
 import {
@@ -10,7 +9,6 @@ import {
   listRunEvents,
   releaseTask,
   withTenantTx,
-  type WakeupHint,
 } from "@chronograph/db";
 import {
   ClaimTasksRequestSchema,
@@ -21,38 +19,10 @@ import {
 } from "@chronograph/protocol";
 import type { ChronographMetrics } from "@chronograph/protocol/telemetry";
 import type { WorkerAuthVerifier, WorkerPrincipal } from "../plugins/worker-auth.js";
+import { createWakeupBus, type WakeupBus } from "../services/wakeup.js";
 
-export interface WakeupBus {
-  publish(hints: WakeupHint[]): void;
-  waitFor(key: string, timeoutMs: number): Promise<void>;
-}
-
-export function createInMemoryWakeupBus(): WakeupBus {
-  const emitter = new EventEmitter();
-  emitter.setMaxListeners(1_000);
-  return {
-    publish(hints) {
-      for (const h of hints) {
-        emitter.emit(`${h.tenantId}:${h.queueName}:${h.queueMode}:${h.taskType}`);
-      }
-    },
-    waitFor(key, timeoutMs) {
-      if (timeoutMs <= 0) return Promise.resolve();
-      return new Promise((resolve) => {
-        const timer = setTimeout(() => {
-          emitter.off(key, onWake);
-          resolve();
-        }, timeoutMs);
-        timer.unref?.();
-        const onWake = () => {
-          clearTimeout(timer);
-          resolve();
-        };
-        emitter.once(key, onWake);
-      });
-    },
-  };
-}
+export type { WakeupBus };
+export const createInMemoryWakeupBus = () => createWakeupBus();
 
 export function registerWorkerRpcRoutes(
   app: FastifyInstance,
@@ -175,6 +145,7 @@ export function registerWorkerRpcRoutes(
         return reply.code(409).send({ error: res.conflict ?? "Conflict" });
       }
       deps.wakeupBus.publish(res.wakeups);
+      if (res.runId) deps.wakeupBus.publishRunEvent(res.runId, res.lastSeq ?? 0);
       return { ok: true };
     }
 
@@ -182,6 +153,7 @@ export function registerWorkerRpcRoutes(
       completeWorkflowTurn(c, req.params.id, body),
     );
     deps.wakeupBus.publish(res.wakeups);
+    if (res.runId) deps.wakeupBus.publishRunEvent(res.runId, res.lastSeq ?? 0);
     if (!res.ok) {
       if (res.conflict === "FENCE_MISMATCH") {
         deps.metrics.fenceRejectionsTotal.inc({ task_type: "WORKFLOW_TURN" });

@@ -7,6 +7,8 @@ import { loadSchedulerConfig, type SchedulerConfig } from "./config.js";
 import { LeaseReaper } from "./scheduler/lease-reaper.js";
 import { SignalSweeper } from "./scheduler/signal-sweeper.js";
 import { TimerSweeper } from "./scheduler/timer-sweeper.js";
+import { RedisCoordinator } from "./services/redis.js";
+import { createWakeupBus } from "./services/wakeup.js";
 
 export interface SchedulerHandle {
   timerSweeper: TimerSweeper;
@@ -35,6 +37,22 @@ export async function startScheduler(opts: StartSchedulerOptions = {}): Promise<
   const ownsPool = !opts.systemPool;
   const metrics = opts.metrics ?? createChronographMetrics();
 
+  const redis = new RedisCoordinator({
+    ...(config.REDIS_URL !== undefined ? { redisUrl: config.REDIS_URL } : {}),
+    metrics,
+  });
+  if (redis.isConfigured()) {
+    await redis.connect();
+  }
+  const wakeupBus = createWakeupBus(redis);
+  const publishWakeups = async (wakeups: WakeupHint[]) => {
+    wakeupBus.publish(wakeups);
+    for (const w of wakeups) {
+      if (w.runId) wakeupBus.publishRunEvent(w.runId, 0);
+    }
+    await opts.onWakeups?.(wakeups);
+  };
+
   const metricsApp = Fastify({
     logger: { level: config.LOG_LEVEL },
   });
@@ -62,7 +80,7 @@ export async function startScheduler(opts: StartSchedulerOptions = {}): Promise<
     metrics,
     ...(opts.timerMinIdleMs !== undefined ? { minIdleMs: opts.timerMinIdleMs } : {}),
     ...(opts.timerMaxIdleMs !== undefined ? { maxIdleMs: opts.timerMaxIdleMs } : {}),
-    ...(opts.onWakeups !== undefined ? { onWakeups: opts.onWakeups } : {}),
+    onWakeups: publishWakeups,
     onError: onError("timer-sweeper"),
   });
 
@@ -70,7 +88,7 @@ export async function startScheduler(opts: StartSchedulerOptions = {}): Promise<
     pool: systemPool,
     metrics,
     ...(opts.leaseIntervalMs !== undefined ? { intervalMs: opts.leaseIntervalMs } : {}),
-    ...(opts.onWakeups !== undefined ? { onWakeups: opts.onWakeups } : {}),
+    onWakeups: publishWakeups,
     onError: onError("lease-reaper"),
   });
 
@@ -78,7 +96,7 @@ export async function startScheduler(opts: StartSchedulerOptions = {}): Promise<
     pool: systemPool,
     metrics,
     ...(opts.signalIntervalMs !== undefined ? { intervalMs: opts.signalIntervalMs } : {}),
-    ...(opts.onWakeups !== undefined ? { onWakeups: opts.onWakeups } : {}),
+    onWakeups: publishWakeups,
     onError: onError("signal-sweeper"),
   });
 
@@ -123,6 +141,7 @@ export async function startScheduler(opts: StartSchedulerOptions = {}): Promise<
     clearInterval(statsInterval);
     await Promise.all([timerSweeper.stop(), leaseReaper.stop(), signalSweeper.stop()]);
     await metricsApp.close();
+    await redis.close();
     if (ownsPool) {
       await systemPool.end();
     }

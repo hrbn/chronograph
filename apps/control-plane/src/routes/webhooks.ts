@@ -5,7 +5,8 @@ import { z } from "zod";
 import { lookupTenantWebhook } from "@chronograph/db";
 import { defaultPayloadCodec, EncodedPayloadSchema } from "@chronograph/protocol";
 import type { ChronographMetrics } from "@chronograph/protocol/telemetry";
-import type { WakeupBus } from "./worker-rpc.js";
+import type { RedisCoordinator } from "../services/redis.js";
+import type { WakeupBus } from "../services/wakeup.js";
 
 const MAX_REPLAY_WINDOW_SECONDS = 300; // 5 minutes
 
@@ -20,6 +21,8 @@ export interface WebhookRoutesDeps {
   apiPool: pg.Pool;
   wakeupBus: WakeupBus;
   metrics: ChronographMetrics;
+  redis?: RedisCoordinator;
+  rateLimitPerMin?: number;
   nowSeconds?: () => number;
 }
 
@@ -91,6 +94,17 @@ export function registerWebhookRoutes(app: FastifyInstance, deps: WebhookRoutesD
       if (!tenant.webhookSecret) {
         deps.metrics.authFailuresTotal.inc({ status: "401", error_class: "WEBHOOK_NO_SECRET" });
         return reply.code(401).send({ error: "Webhook secret is not configured for tenant" });
+      }
+
+      if (deps.redis) {
+        const rl = await deps.redis.checkRateLimit(
+          `webhook:${tenant.tenantId}`,
+          deps.rateLimitPerMin ?? 60,
+          60_000,
+        );
+        if (!rl.allowed) {
+          return reply.code(429).send({ error: "Webhook rate limit exceeded" });
+        }
       }
 
       const rawBody = req.body?.rawBody ?? "";

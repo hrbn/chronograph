@@ -6,6 +6,7 @@ import { createPgPool, getWorkflowRun, runMigrations, withTenantTx } from "@chro
 import { defineActivity, defineWorkflow } from "@chronograph/sdk";
 import { fromPg, startWorkflowInTx } from "@chronograph/sdk/pg-tx";
 import { ChronographWorker, HttpWorkerTransport } from "@chronograph/worker";
+import { loadConfig } from "../src/config.js";
 import { buildControlPlaneServer } from "../src/server.js";
 
 describe("Control Plane Worker RPC + ChronographWorker end-to-end (Phase 1)", () => {
@@ -33,14 +34,14 @@ describe("Control Plane Worker RPC + ChronographWorker end-to-end (Phase 1)", ()
     tenantId = t.rows[0]!.id;
 
     const { app } = await buildControlPlaneServer({
-      config: {
-        PORT: 0,
+      config: loadConfig({
+        PORT: "0",
         HOST: "127.0.0.1",
         DATABASE_URL_API: apiConn.toString(),
         CHRONOGRAPH_AUTH_MODE: "dev",
         CHRONOGRAPH_DEV_WORKER_TOKEN: "test-secret",
         LOG_LEVEL: "silent",
-      },
+      }),
       apiPool,
     });
     const addr = await app.listen({ port: 0, host: "127.0.0.1" });

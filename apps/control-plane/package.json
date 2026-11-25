@@ -4,6 +4,12 @@
   "private": true,
   "type": "module",
   "files": ["dist"],
+  "exports": {
+    ".": {
+      "types": "./dist/lib.d.ts",
+      "import": "./dist/lib.js"
+    }
+  },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
@@ -13,7 +19,12 @@
   "dependencies": {
     "@chronograph/db": "workspace:*",
     "@chronograph/protocol": "workspace:*",
+    "@fastify/cookie": "^11.0.2",
+    "@fastify/rate-limit": "^10.2.2",
+    "@simplewebauthn/server": "^13.1.1",
     "fastify": "^5.2.2",
+    "ioredis": "^5.6.0",
+    "jose": "^6.0.10",
     "pg": "^8.14.1",
     "pino": "^9.6.0",
     "zod": "^4.0.0"
@@ -23,6 +34,7 @@
     "@chronograph/sdk": "workspace:*",
     "@chronograph/worker": "workspace:*",
     "@testcontainers/postgresql": "^10.22.0",
+    "@testcontainers/redis": "^10.22.0",
     "@types/node": "^22.13.10",
     "@types/pg": "^8.11.11",
     "typescript": "^5.8.2",

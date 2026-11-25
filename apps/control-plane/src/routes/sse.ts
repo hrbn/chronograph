@@ -1,0 +1,146 @@
+import type { FastifyInstance } from "fastify";
+import type pg from "pg";
+import { getWorkflowRun, listRunEvents, withTenantTx } from "@chronograph/db";
+import { enforcePrincipal, type PrincipalResolver } from "../plugins/csrf-rbac.js";
+import type { WakeupBus } from "../services/wakeup.js";
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const TERMINAL_EVENT_TYPES = new Set([
+  "WORKFLOW_COMPLETED",
+  "WORKFLOW_FAILED",
+  "WORKFLOW_CANCELED",
+  "WORKFLOW_CONTINUED_AS_NEW",
+]);
+
+export interface SseRoutesDeps {
+  apiPool: pg.Pool;
+  wakeupBus: WakeupBus;
+  resolvePrincipal: PrincipalResolver;
+  heartbeatIntervalMs?: number;
+  degradedPollIntervalMs?: number;
+}
+
+export function registerSseRoutes(app: FastifyInstance, deps: SseRoutesDeps): void {
+  const heartbeatMs = deps.heartbeatIntervalMs ?? 15_000;
+  const fallbackPollMs = deps.degradedPollIntervalMs ?? 1_000;
+
+  app.get<{
+    Params: { id: string };
+    Querystring: { afterSeq?: string; closeOnTerminal?: string };
+  }>("/v1/runs/:id/stream", async (req, reply) => {
+    const principal = await enforcePrincipal(deps.resolvePrincipal, req, reply, [
+      "viewer",
+      "operator",
+      "finance_approver",
+      "tenant_admin",
+    ]);
+    if (!principal) return;
+    if (!UUID_REGEX.test(req.params.id)) {
+      return reply.code(400).send({ error: "Invalid run ID format" });
+    }
+
+    const runId = req.params.id;
+    const run = await withTenantTx(deps.apiPool, principal.tenantId, (c) =>
+      getWorkflowRun(c, runId),
+    );
+    if (!run) {
+      return reply.code(404).send({ error: "Run not found" });
+    }
+
+    const lastEventIdHeader = req.headers["last-event-id"];
+    const parsedHeader =
+      typeof lastEventIdHeader === "string" && /^\d+$/.test(lastEventIdHeader)
+        ? Number(lastEventIdHeader)
+        : 0;
+    const parsedQuery =
+      typeof req.query.afterSeq === "string" && /^\d+$/.test(req.query.afterSeq)
+        ? Number(req.query.afterSeq)
+        : 0;
+
+    let lastSentSeq = Math.max(parsedHeader, parsedQuery);
+    const closeOnTerminal = req.query.closeOnTerminal === "true";
+
+    reply.hijack();
+    reply.raw.writeHead(200, {
+      "content-type": "text/event-stream; charset=utf-8",
+      "cache-control": "no-cache, no-transform",
+      connection: "keep-alive",
+      "x-accel-buffering": "no",
+    });
+
+    let closed = false;
+    let flushing = false;
+    let pendingFlush = false;
+
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      unsub();
+      clearInterval(hbTimer);
+      clearInterval(pollTimer);
+      if (!reply.raw.writableEnded) {
+        reply.raw.end();
+      }
+    };
+
+    const flushFromDb = async (): Promise<void> => {
+      if (closed) return;
+      if (flushing) {
+        pendingFlush = true;
+        return;
+      }
+      flushing = true;
+      try {
+        do {
+          pendingFlush = false;
+          const events = await withTenantTx(deps.apiPool, principal.tenantId, (c) =>
+            listRunEvents(c, runId, lastSentSeq),
+          );
+          for (const ev of events) {
+            if (closed) return;
+            if (ev.seq <= lastSentSeq) continue;
+            lastSentSeq = ev.seq;
+            reply.raw.write(`id: ${ev.seq}\nevent: ${ev.eventType}\ndata: ${JSON.stringify(ev)}\n\n`);
+            if (closeOnTerminal && TERMINAL_EVENT_TYPES.has(ev.eventType)) {
+              cleanup();
+              return;
+            }
+          }
+        } while (pendingFlush && !closed);
+      } catch {
+        // Keep stream open on transient DB errors; next wakeup/poll retries
+      } finally {
+        flushing = false;
+      }
+    };
+
+    // 1. Subscribe BEFORE initial DB catch-up to prevent missing events during handoff
+    const unsub = deps.wakeupBus.subscribeRunEvents(runId, (seq) => {
+      if (seq === 0 || seq > lastSentSeq) {
+        void flushFromDb();
+      }
+    });
+
+    // 2. Heartbeat comment every 15s
+    const hbTimer = setInterval(() => {
+      if (!closed && !reply.raw.writableEnded) {
+        reply.raw.write(": heartbeat\n\n");
+      }
+    }, heartbeatMs);
+    hbTimer.unref?.();
+
+    // 3. 1s DB fallback poll whenever Redis is degraded (or as low-frequency safety net)
+    const pollTimer = setInterval(() => {
+      if (!closed && deps.wakeupBus.isRedisDegraded()) {
+        void flushFromDb();
+      }
+    }, fallbackPollMs);
+    pollTimer.unref?.();
+
+    req.raw.on("close", cleanup);
+    req.raw.on("error", cleanup);
+
+    // Initial catch-up
+    await flushFromDb();
+  });
+}
