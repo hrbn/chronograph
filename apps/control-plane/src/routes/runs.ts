@@ -15,6 +15,7 @@ import {
   EncodedPayloadSchema,
   TraceContextSchema,
 } from "@chronograph/protocol";
+import { getTracer, injectTraceContext, withLinkedSpan } from "@chronograph/protocol/telemetry";
 import { enforcePrincipal, type PrincipalResolver } from "../plugins/csrf-rbac.js";
 import type { WakeupBus } from "../services/wakeup.js";
 
@@ -107,18 +108,32 @@ export function registerRunsRoutes(app: FastifyInstance, deps: RunsRoutesDeps): 
       ? body.input
       : defaultPayloadCodec.encode(body.input);
 
-    const res = await deps.apiPool.query<{ run_id: string; outcome: string }>(
-      "SELECT run_id, outcome FROM chronograph.start_run_v1($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb)",
-      [
-        principal.tenantId,
-        body.namespace,
-        body.workflowName,
-        workflowId,
-        body.queueName,
-        body.idempotencyKey ?? null,
-        JSON.stringify(encodedInput),
-        body.traceContext ? JSON.stringify(body.traceContext) : null,
-      ],
+    const res = await withLinkedSpan(
+      getTracer("chronograph-control-plane"),
+      "chronograph.run.start",
+      {
+        links: [body.traceContext ?? null],
+        attributes: {
+          "chronograph.workflow_name": body.workflowName,
+          "chronograph.queue_name": body.queueName,
+        },
+      },
+      async () => {
+        const effectiveTrace = body.traceContext ?? injectTraceContext();
+        return deps.apiPool.query<{ run_id: string; outcome: string }>(
+          "SELECT run_id, outcome FROM chronograph.start_run_v1($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb)",
+          [
+            principal.tenantId,
+            body.namespace,
+            body.workflowName,
+            workflowId,
+            body.queueName,
+            body.idempotencyKey ?? null,
+            JSON.stringify(encodedInput),
+            effectiveTrace ? JSON.stringify(effectiveTrace) : null,
+          ],
+        );
+      },
     );
     const row = res.rows[0]!;
 

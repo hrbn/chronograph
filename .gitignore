@@ -6,4 +6,6 @@ infra/.terraform/
 infra/.terraform.lock.hcl
 *.tfstate
 *.tfstate.*
+test-results/
+playwright-report/
 .DS_Store

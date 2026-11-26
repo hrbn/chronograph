@@ -8,6 +8,7 @@ import {
   type QueueMode,
   type TaskType,
 } from "@chronograph/protocol";
+import { getTracer, withLinkedSpan } from "@chronograph/protocol/telemetry";
 import type { AnyActivityDefinition, AnyWorkflowDefinition } from "@chronograph/sdk";
 import { executeActivityTask } from "./activity-runner.js";
 import type { WorkerTransport } from "./transport.js";
@@ -161,6 +162,25 @@ export class ChronographWorker {
   }
 
   private async dispatchTask(task: ClaimedTask): Promise<void> {
+    return withLinkedSpan(
+      getTracer("chronograph-worker"),
+      task.taskType === "ACTIVITY" ? "chronograph.worker.activity" : "chronograph.worker.turn",
+      {
+        links: [task.traceContext],
+        attributes: {
+          "chronograph.run_id": task.runId,
+          "chronograph.workflow_name": task.workflowName,
+          "chronograph.queue_name": this.queueName,
+          "chronograph.queue_mode": this.queueMode,
+          "chronograph.task_type": task.taskType,
+          ...(task.activityName ? { "chronograph.activity_name": task.activityName } : {}),
+        },
+      },
+      () => this.executeTaskInner(task),
+    );
+  }
+
+  private async executeTaskInner(task: ClaimedTask): Promise<void> {
     if (task.taskType === "ACTIVITY") {
       const activity = task.activityName ? this.activities.get(task.activityName) : undefined;
       if (!activity) {
