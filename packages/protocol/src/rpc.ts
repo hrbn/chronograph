@@ -111,8 +111,8 @@ export type WorkflowCommand = z.infer<typeof WorkflowCommandSchema>;
 
 export interface ActivityMockSpec {
   output?: unknown;
-  error?: string;
-  invocationIndex?: number;
+  error?: string | undefined;
+  invocationIndex?: number | undefined;
 }
 
 export type MockOverridesMap = Record<string, ActivityMockSpec | ActivityMockSpec[]>;
@@ -254,12 +254,12 @@ export type SignalRunRequest = z.infer<typeof SignalRunRequestSchema>;
 
 export const ForkRunRequestSchema = z.object({
   forkedFromSeq: z.number().int().positive(),
-  stepOverride: EncodedPayloadSchema.optional(),
+  stepOverride: z.unknown().optional(),
   syntheticSignals: z
     .array(
       z.object({
         signalName: z.string().min(1),
-        payload: EncodedPayloadSchema,
+        payload: z.unknown(),
       }),
     )
     .default([]),

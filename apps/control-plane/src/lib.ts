@@ -8,3 +8,5 @@ export * from "./services/redis.js";
 export * from "./services/wakeup.js";
 export * from "./services/webauthn.js";
 export * from "./routes/webhooks.js";
+export * from "./routes/forks.js";
+export * from "./routes/demo-chaos.js";
