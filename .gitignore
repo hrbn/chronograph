@@ -8,4 +8,5 @@ infra/.terraform.lock.hcl
 *.tfstate.*
 test-results/
 playwright-report/
+apps/bench/results/
 .DS_Store
