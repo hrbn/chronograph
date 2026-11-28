@@ -274,9 +274,10 @@ export async function sweepExpiredLeasesBatch(
       namespace: string;
       queue_name: string;
       is_shadow: boolean;
+      status: string;
       last_seq: number;
     }>(
-      `SELECT id, tenant_id, namespace, queue_name, is_shadow, last_seq
+      `SELECT id, tenant_id, namespace, queue_name, is_shadow, status, last_seq
        FROM chronograph.workflow_runs
        WHERE id = ANY($1::uuid[])
        ORDER BY id ASC
@@ -307,6 +308,7 @@ export async function sweepExpiredLeasesBatch(
       command_id: string | null;
       activity_name: string | null;
       payload_json: unknown;
+      cancel_requested: boolean;
       attempt: number;
       max_attempts: number;
       lease_owner: string | null;
@@ -314,7 +316,7 @@ export async function sweepExpiredLeasesBatch(
     }>(
       `SELECT id, tenant_id, namespace, queue_name, queue_mode, task_type,
               run_id, scheduled_seq, command_id, activity_name, payload_json,
-              attempt, max_attempts, lease_owner, trace_context
+              cancel_requested, attempt, max_attempts, lease_owner, trace_context
        FROM chronograph.task_queue
        WHERE id = ANY($1::bigint[])
          AND run_id = ANY($2::uuid[])
@@ -326,6 +328,12 @@ export async function sweepExpiredLeasesBatch(
 
     for (const task of tasksRes.rows) {
       const run = lockedRunMap.get(task.run_id)!;
+      const isRunnable = run.status === "RUNNING" || run.status === "SUSPENDED";
+      // Retire canceled tasks or tasks belonging to terminal/quarantined runs rather than retrying or dead-lettering
+      if (task.cancel_requested || !isRunnable) {
+        await client.query("DELETE FROM chronograph.task_queue WHERE id = $1", [task.id]);
+        continue;
+      }
       if (task.attempt < task.max_attempts) {
         const backoffMs = computeRetryBackoffMs(task.attempt);
         await client.query(
@@ -392,6 +400,7 @@ export async function sweepExpiredLeasesBatch(
             namespace: run.namespace,
             queueName: run.queue_name,
             isShadow: run.is_shadow,
+            status: run.status,
             lastSeq: run.last_seq,
           },
           error: timeoutErr,

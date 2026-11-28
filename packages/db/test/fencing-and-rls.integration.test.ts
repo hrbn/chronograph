@@ -8,10 +8,12 @@ import {
   completeWorkflowTurn,
   createPgPool,
   createShadowFork,
+  failTask,
   listRunEvents,
   listWorkflowRuns,
   runMigrations,
   sweepDueTimersBatch,
+  sweepExpiredLeasesBatch,
   withTenantTx,
 } from "../src/index.js";
 
@@ -308,5 +310,189 @@ describe("@chronograph/db fencing, immutability, RLS, and forks (PostgreSQL 17)"
 
     const events = await withTenantTx(apiPool, tenantA, (c) => listRunEvents(c, runId));
     expect(events.some((e) => e.eventType === "TIMER_FIRED")).toBe(true);
+  });
+
+  it("retires canceled leases on expiry, blocks late activity failures from restarting finished/quarantined runs, persists timeoutMs, and computes per-activity shadow invocation indices", async () => {
+    const input = defaultPayloadCodec.encode({ ok: true });
+    const startRes = await apiPool.query<{ run_id: string }>(
+      "SELECT run_id FROM chronograph.start_run_v1($1, 'default', 'w-guards', 'wf-guards-1', 'q-guards', 'idem-guards-1', $2::jsonb, NULL)",
+      [tenantA, JSON.stringify(input)],
+    );
+    const runId = startRes.rows[0]!.run_id;
+
+    // 1. Schedule two parallel activities with custom timeoutMs=1234
+    const [turn1] = await withTenantTx(apiPool, tenantA, (c) =>
+      claimTaskBatch(c, {
+        tenantId: tenantA,
+        namespace: "default",
+        queueName: "q-guards",
+        queueMode: "live",
+        taskType: "WORKFLOW_TURN",
+        limit: 1,
+        leaseDurationMs: 10_000,
+        workerId: "w-g1",
+      }),
+    );
+    await withTenantTx(apiPool, tenantA, (c) =>
+      completeWorkflowTurn(c, turn1!.id, {
+        taskType: "WORKFLOW_TURN",
+        fenceToken: turn1!.fenceToken,
+        expectedLastSeq: turn1!.lastSeq,
+        workerBuildId: "v1",
+        outcome: "SUSPEND",
+        hasRaceResolution: false,
+        commands: [
+          {
+            type: "SCHEDULE_ACTIVITY",
+            commandId: "root/all:0/branch:a/act:0:act-a",
+            activityName: "act-a",
+            input,
+            maxAttempts: 3,
+            timeoutMs: 1234,
+          },
+          {
+            type: "SCHEDULE_ACTIVITY",
+            commandId: "root/all:0/branch:b/act:0:act-b",
+            activityName: "act-b",
+            input,
+            maxAttempts: 3,
+            timeoutMs: 4321,
+          },
+        ],
+      }),
+    );
+
+    const acts = await withTenantTx(apiPool, tenantA, (c) =>
+      claimTaskBatch(c, {
+        tenantId: tenantA,
+        namespace: "default",
+        queueName: "q-guards",
+        queueMode: "live",
+        taskType: "ACTIVITY",
+        limit: 5,
+        leaseDurationMs: 10_000,
+        workerId: "w-g1",
+      }),
+    );
+    expect(acts).toHaveLength(2);
+    const actA = acts.find((a) => a.activityName === "act-a")!;
+    const actB = acts.find((a) => a.activityName === "act-b")!;
+    expect(actA.timeoutMs).toBe(1234);
+    expect(actB.timeoutMs).toBe(4321);
+
+    // 2. Mark actA cancel_requested=true and expire its lease -> reaper MUST retire (delete) it, NOT retry or DLQ
+    await adminPool.query(
+      "UPDATE chronograph.task_queue SET cancel_requested = true, leased_until = now() - interval '5 seconds' WHERE id = $1",
+      [actA.id],
+    );
+    const reaped = await sweepExpiredLeasesBatch(systemPool, 100);
+    expect(reaped.reclaimedCount).toBe(0);
+    expect(reaped.deadLetteredCount).toBe(0);
+    const actARemaining = await adminPool.query("SELECT id FROM chronograph.task_queue WHERE id = $1", [actA.id]);
+    expect(actARemaining.rows).toHaveLength(0);
+
+    // 3. Transition run to QUARANTINED_NONDETERMINISM and verify late failTask on actB does NOT enqueue a WORKFLOW_TURN
+    await adminPool.query(
+      "UPDATE chronograph.workflow_runs SET status = 'QUARANTINED_NONDETERMINISM' WHERE id = $1",
+      [runId],
+    );
+    const failLate = await withTenantTx(apiPool, tenantA, (c) =>
+      failTask(c, actB.id, {
+        fenceToken: actB.fenceToken,
+        workerBuildId: "v1",
+        error: { name: "Error", message: "late failure", code: "ERR", retryable: false },
+        retryable: false,
+      }),
+    );
+    expect(failLate.ok).toBe(true);
+    expect(failLate.wakeups).toHaveLength(0);
+    const turnsAfterLateFail = await adminPool.query(
+      "SELECT id FROM chronograph.task_queue WHERE run_id = $1 AND task_type = 'WORKFLOW_TURN'",
+      [runId],
+    );
+    expect(turnsAfterLateFail.rows).toHaveLength(0);
+
+    // 4. Shadow fork per-activity invocation index: A (seq 3 -> idx 0), B (seq 4 -> idx 0), second A (seq 5 -> idx 1)
+    const forkStart = await apiPool.query<{ run_id: string }>(
+      "SELECT run_id FROM chronograph.start_run_v1($1, 'default', 'w-shadow-idx', 'wf-sidx', 'q-sidx', 'idem-sidx', $2::jsonb, NULL)",
+      [tenantA, JSON.stringify(input)],
+    );
+    const parentId = forkStart.rows[0]!.run_id;
+    const forkRes = await withTenantTx(apiPool, tenantA, (c) =>
+      createShadowFork(c, {
+        parentRunId: parentId,
+        forkedFromSeq: 1,
+        actorId: "tester",
+        activityMocks: {},
+      }),
+    );
+    const [shadowTurn] = await withTenantTx(apiPool, tenantA, (c) =>
+      claimTaskBatch(c, {
+        tenantId: tenantA,
+        namespace: "default",
+        queueName: "q-sidx",
+        queueMode: "shadow",
+        taskType: "WORKFLOW_TURN",
+        limit: 1,
+        leaseDurationMs: 10_000,
+        workerId: "w-shadow",
+      }),
+    );
+    await withTenantTx(apiPool, tenantA, (c) =>
+      completeWorkflowTurn(c, shadowTurn!.id, {
+        taskType: "WORKFLOW_TURN",
+        fenceToken: shadowTurn!.fenceToken,
+        expectedLastSeq: shadowTurn!.lastSeq,
+        workerBuildId: "v1",
+        outcome: "SUSPEND",
+        hasRaceResolution: false,
+        commands: [
+          {
+            type: "SCHEDULE_ACTIVITY",
+            commandId: "root/all:0/branch:p1/act:0:step-a",
+            activityName: "step-a",
+            input,
+            maxAttempts: 1,
+            timeoutMs: 5_000,
+          },
+          {
+            type: "SCHEDULE_ACTIVITY",
+            commandId: "root/all:0/branch:p2/act:1:step-b",
+            activityName: "step-b",
+            input,
+            maxAttempts: 1,
+            timeoutMs: 5_000,
+          },
+          {
+            type: "SCHEDULE_ACTIVITY",
+            commandId: "root/all:0/branch:p3/act:0:step-a",
+            activityName: "step-a",
+            input,
+            maxAttempts: 1,
+            timeoutMs: 5_000,
+          },
+        ],
+      }),
+    );
+    const shadowActs = await withTenantTx(apiPool, tenantA, (c) =>
+      claimTaskBatch(c, {
+        tenantId: tenantA,
+        namespace: "default",
+        queueName: "q-sidx",
+        queueMode: "shadow",
+        taskType: "ACTIVITY",
+        limit: 5,
+        leaseDurationMs: 10_000,
+        workerId: "w-shadow",
+      }),
+    );
+    expect(shadowActs.filter((a) => a.runId === forkRes.runId)).toHaveLength(3);
+    const stepAs = shadowActs
+      .filter((a) => a.activityName === "step-a")
+      .sort((a, b) => (a.scheduledSeq ?? 0) - (b.scheduledSeq ?? 0));
+    const stepB = shadowActs.find((a) => a.activityName === "step-b")!;
+    expect(stepAs[0]!.activityInvocationIndex).toBe(0);
+    expect(stepAs[1]!.activityInvocationIndex).toBe(1);
+    expect(stepB.activityInvocationIndex).toBe(0);
   });
 });

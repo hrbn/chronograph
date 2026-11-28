@@ -216,6 +216,8 @@ export async function replayWorkflowTurn(opts: ReplayTurnOptions): Promise<Repla
     string,
     { kind: "ACTIVITY" | "TIMER"; scheduledSeq: number; targetName: string }
   >();
+  // Losing race branch prefixes are exempted from post-completion unconsumed-intent quarantine
+  const losingRaceBranchPrefixes = new Set<string>();
 
   let currentWatermark = 0;
   let inLivePhase = false;
@@ -291,16 +293,25 @@ export async function replayWorkflowTurn(opts: ReplayTurnOptions): Promise<Repla
         consumedSignalSeqs.add(ev.seq);
         resolveSignalWaiter(waiter, codec.decode(ev.payload.payload));
         if (waiter.timeoutCommandId) {
-          const openTimer = openScheduledByCommandId.get(waiter.timeoutCommandId);
-          if (openTimer && inLivePhase) {
-            bufferedCommands.push({
-              type: "CANCEL_TIMER",
-              commandId: waiter.timeoutCommandId,
-              scheduledSeq: openTimer.scheduledSeq,
-              timerKey: openTimer.targetName,
-              reason: "signal_received",
-            });
-            openScheduledByCommandId.delete(waiter.timeoutCommandId);
+          // If the signal arrived before waitForSignal first persisted its timer, remove the buffered START_TIMER
+          const bufferedIdx = bufferedCommands.findIndex(
+            (c) => c.type === "START_TIMER" && c.commandId === waiter.timeoutCommandId,
+          );
+          if (bufferedIdx !== -1) {
+            bufferedCommands.splice(bufferedIdx, 1);
+            pendingByCommandId.delete(waiter.timeoutCommandId);
+          } else {
+            const openTimer = openScheduledByCommandId.get(waiter.timeoutCommandId);
+            if (openTimer && inLivePhase) {
+              bufferedCommands.push({
+                type: "CANCEL_TIMER",
+                commandId: waiter.timeoutCommandId,
+                scheduledSeq: openTimer.scheduledSeq,
+                timerKey: openTimer.targetName,
+                reason: "signal_received",
+              });
+              openScheduledByCommandId.delete(waiter.timeoutCommandId);
+            }
           }
         }
         return true;
@@ -648,17 +659,26 @@ export async function replayWorkflowTurn(opts: ReplayTurnOptions): Promise<Repla
           if (!winnerEntry) {
             recordDivergence(0, raceId, `RACE_RESOLVED(${recordedWinner})`, "missing branch", null);
           }
+          for (const b of branchPromises) {
+            if (b.branchKey !== recordedWinner) {
+              losingRaceBranchPrefixes.add(b.prefix);
+            }
+          }
           const value = await winnerEntry.promise;
           return { winner: recordedWinner, value } as {
             [K in keyof T]: { winner: K; value: Awaited<ReturnType<T[K]>> };
           }[keyof T];
         }
 
-        const win = await Promise.race(
-          branchPromises.map(async (b) => ({
-            winner: b.branchKey,
-            value: await b.promise,
-          })),
+        const settled = await Promise.race(
+          branchPromises.map(async (b) => {
+            try {
+              const value = await b.promise;
+              return { winner: b.branchKey, status: "fulfilled" as const, value };
+            } catch (reason) {
+              return { winner: b.branchKey, status: "rejected" as const, reason };
+            }
+          }),
         );
 
         hasRaceResolution = true;
@@ -666,12 +686,14 @@ export async function replayWorkflowTurn(opts: ReplayTurnOptions): Promise<Repla
           type: "RESOLVE_RACE",
           commandId: raceId,
           raceId,
-          winnerBranchKey: win.winner,
+          winnerBranchKey: settled.winner,
         });
 
-        // Emit explicit cancellations for still-open commands in losing branches
+        // Record losing branch prefixes and emit explicit cancellations for still-open commands
+        // (even when the winning branch rejected!)
         for (const loser of branchPromises) {
-          if (loser.branchKey === win.winner) continue;
+          if (loser.branchKey === settled.winner) continue;
+          losingRaceBranchPrefixes.add(loser.prefix);
           for (const [cmdId, info] of openScheduledByCommandId.entries()) {
             if (!cmdId.startsWith(`${loser.prefix}/`)) continue;
             if (info.kind === "TIMER") {
@@ -695,7 +717,13 @@ export async function replayWorkflowTurn(opts: ReplayTurnOptions): Promise<Repla
           }
         }
 
-        return win as { [K in keyof T]: { winner: K; value: Awaited<ReturnType<T[K]>> } }[keyof T];
+        if (settled.status === "rejected") {
+          throw settled.reason;
+        }
+
+        return { winner: settled.winner, value: settled.value } as {
+          [K in keyof T]: { winner: K; value: Awaited<ReturnType<T[K]>> };
+        }[keyof T];
       },
     };
   }
@@ -792,6 +820,45 @@ export async function replayWorkflowTurn(opts: ReplayTurnOptions): Promise<Repla
   }
 
   if (finished) {
+    // Verify all recorded intents across non-losing branches were consumed before accepting
+    // any terminal outcome (detects builds that removed a trailing step or an entire parallel branch).
+    let earliestUnconsumed: WorkflowEvent | null = null;
+    for (const [branchPath, intents] of recordedIntentsByBranch.entries()) {
+      let inLosingRaceBranch = false;
+      for (const prefix of losingRaceBranchPrefixes) {
+        if (branchPath === prefix || branchPath.startsWith(`${prefix}/`)) {
+          inLosingRaceBranch = true;
+          break;
+        }
+      }
+      if (inLosingRaceBranch) continue;
+      const cursor = branchIntentCursor.get(branchPath) ?? 0;
+      if (cursor < intents.length) {
+        const missing = intents[cursor]!;
+        if (!earliestUnconsumed || missing.seq < earliestUnconsumed.seq) {
+          earliestUnconsumed = missing;
+        }
+      }
+    }
+    if (earliestUnconsumed) {
+      const actualOutcome = isContinueAsNew
+        ? "WORKFLOW_CONTINUED_AS_NEW"
+        : hasFailure
+          ? "WORKFLOW_FAILED"
+          : "WORKFLOW_COMPLETED";
+      return {
+        kind: "QUARANTINE",
+        diff: {
+          seq: earliestUnconsumed.seq,
+          commandId: earliestUnconsumed.commandId ?? parentBranchPath(""),
+          expected: describeEvent(earliestUnconsumed),
+          actual: actualOutcome,
+          originalBuildId: earliestUnconsumed.workerBuildId,
+          replayBuildId: opts.workerBuildId,
+        },
+      };
+    }
+
     if (isContinueAsNew) {
       return {
         kind: "CONTINUE_AS_NEW",

@@ -1,4 +1,5 @@
 import {
+  ActivityTimeoutError,
   ChronographError,
   defaultPayloadCodec,
   NonRetryableError,
@@ -17,17 +18,12 @@ import {
 } from "@chronograph/sdk";
 import type { WorkerTransport } from "./transport.js";
 
-function parseInvocationIndex(commandId: string | null): number {
-  if (!commandId) return 0;
-  const match = /\/act:(\d+):/.exec(commandId);
-  return match ? Number(match[1]) : 0;
-}
-
 function findShadowMock(task: ClaimedTask): ActivityMockSpec | null {
   if (!task.activityName) return null;
   const entry = task.mockOverrides[task.activityName];
   if (!entry) return null;
-  const idx = parseInvocationIndex(task.commandId);
+  // Use authoritative per-activity-name run-wide invocation index populated by the Control Plane
+  const idx = task.activityInvocationIndex ?? 0;
   if (Array.isArray(entry)) {
     return (
       entry.find((m) => m.invocationIndex === idx) ??
@@ -102,6 +98,9 @@ export async function executeActivityTask(opts: ExecuteActivityOptions): Promise
     }
   }
 
+  let leaseLostOrCancelled = false;
+  let executionTimedOut = false;
+
   let lastHeartbeatAt = Date.now();
   const minHeartbeatGapMs = Math.max(250, Math.floor(opts.leaseDurationMs * 0.5));
 
@@ -117,6 +116,7 @@ export async function executeActivityTask(opts: ExecuteActivityOptions): Promise
       ...(progress !== undefined ? { progress } : {}),
     });
     if (res.status === 409 || !res.body?.ok || res.body.cancelled) {
+      leaseLostOrCancelled = true;
       controller.abort(new Error(res.body?.cancelled ? "Activity cancelled" : "Lease lost (409)"));
     }
   };
@@ -128,6 +128,10 @@ export async function executeActivityTask(opts: ExecuteActivityOptions): Promise
     });
   }, Math.max(500, Math.floor(opts.leaseDurationMs * 0.55)));
   hbInterval.unref?.();
+
+  // Independent activity execution deadline (prevents hanging activities from renewing leases forever)
+  const executionTimeoutMs = task.timeoutMs ?? activity.timeoutMs ?? 30_000;
+  let execDeadlineTimer: ReturnType<typeof setTimeout> | null = null;
 
   try {
     // Shadow execution: resolve mock or fail closed unless allowInShadow === true
@@ -167,12 +171,26 @@ export async function executeActivityTask(opts: ExecuteActivityOptions): Promise
       heartbeat: (progress?: unknown) => sendHeartbeat(progress, progress !== undefined),
     };
 
-    const rawOutput = await activity.run(actCtx, validatedInput as never);
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      execDeadlineTimer = setTimeout(() => {
+        executionTimedOut = true;
+        const timeoutErr = new ActivityTimeoutError(activity.name, executionTimeoutMs);
+        controller.abort(timeoutErr);
+        reject(timeoutErr);
+      }, executionTimeoutMs);
+      execDeadlineTimer.unref?.();
+    });
+
+    const runPromise = Promise.resolve().then(() => activity.run(actCtx, validatedInput as never));
+    // Prevent unhandled rejection if the activity rejects after the deadline timer already fired
+    runPromise.catch(() => {});
+
+    const rawOutput = await Promise.race([runPromise, timeoutPromise]);
     const validatedOutput = activity.output
       ? await validateStandardSchema(activity.output, rawOutput, `activity-output:${activity.name}`)
       : rawOutput;
 
-    if (controller.signal.aborted) {
+    if (leaseLostOrCancelled || executionTimedOut || controller.signal.aborted) {
       return;
     }
 
@@ -184,8 +202,8 @@ export async function executeActivityTask(opts: ExecuteActivityOptions): Promise
       traceContext: injectTraceContext(),
     });
   } catch (err) {
-    if (controller.signal.aborted && !opts.externalAbortSignal?.aborted) {
-      // Lease was already lost or cancelled; do not emit spurious fail
+    if (leaseLostOrCancelled && !executionTimedOut) {
+      // Lease was already lost or explicitly canceled; do not emit spurious fail
       return;
     }
     const { envelope, retryable } = normalizeActivityError(err);
@@ -197,6 +215,7 @@ export async function executeActivityTask(opts: ExecuteActivityOptions): Promise
     });
   } finally {
     clearInterval(hbInterval);
+    if (execDeadlineTimer) clearTimeout(execDeadlineTimer);
     opts.externalAbortSignal?.removeEventListener("abort", onExternalAbort);
   }
 }

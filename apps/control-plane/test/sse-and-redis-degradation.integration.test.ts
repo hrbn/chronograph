@@ -12,6 +12,9 @@ import {
 import { defaultPayloadCodec } from "@chronograph/protocol";
 import { loadConfig } from "../src/config.js";
 import { buildControlPlaneServer } from "../src/server.js";
+import { RedisCoordinator } from "../src/services/redis.js";
+import { createChronographMetrics } from "@chronograph/protocol/telemetry";
+import { Redis } from "ioredis";
 
 function withRole(connUri: string, role: string, password: string): string {
   const url = new URL(connUri);
@@ -130,6 +133,38 @@ describe("Ephemeral Redis Coordination, Lossless SSE & Redis Degradation (PG17 +
     await adminPool?.end();
     await redisContainer?.stop().catch(() => {});
     await pgContainer?.stop();
+  });
+
+  it("awaits Redis SUBSCRIBE acknowledgment in subscribeReady before external publishes arrive", async () => {
+    const coord = new RedisCoordinator({
+      redisUrl: redisContainer.getConnectionUrl(),
+      metrics: createChronographMetrics(),
+    });
+    const externalPub = new Redis(redisContainer.getConnectionUrl());
+    await coord.connect();
+    try {
+      const received: string[] = [];
+      // Run 20 distinct fresh channels back-to-back with immediate external publish right after subscribeReady resolves
+      for (let i = 0; i < 20; i++) {
+        const ch = `chronograph:test:ack:${i}`;
+        let resolveMsg!: () => void;
+        const gotMsg = new Promise<void>((resolve) => {
+          resolveMsg = resolve;
+        });
+        const unsub = await coord.subscribeReady(ch, (msg) => {
+          received.push(msg);
+          resolveMsg();
+        });
+        const subscribers = await externalPub.publish(ch, `msg-${i}`);
+        expect(subscribers).toBeGreaterThanOrEqual(1);
+        await gotMsg;
+        unsub();
+      }
+      expect(received).toHaveLength(20);
+    } finally {
+      await externalPub.quit();
+      await coord.close();
+    }
   });
 
   it("streams lossless deduplicated SSE events with Last-Event-ID and degrades cleanly when Redis stops", async () => {

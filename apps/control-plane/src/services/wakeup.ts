@@ -13,8 +13,10 @@ export interface WakeupBus {
   publish(hints: WakeupHint[]): void;
   publishRunEvent(runId: string, maxSeq: number): void;
   subscribeRunEvents(runId: string, listener: (seq: number) => void): () => void;
+  subscribeRunEventsReady(runId: string, listener: (seq: number) => void): Promise<() => void>;
   publishTenantRunUpdate(tenantId: string, runId: string): void;
   subscribeTenantRuns(tenantId: string, listener: (runId: string) => void): () => void;
+  subscribeTenantRunsReady(tenantId: string, listener: (runId: string) => void): Promise<() => void>;
   waitFor(key: WakeupKey, timeoutMs: number): Promise<void>;
   isRedisDegraded(): boolean;
 }
@@ -48,6 +50,14 @@ export function createWakeupBus(redis?: RedisCoordinator): WakeupBus {
       });
     },
 
+    subscribeRunEventsReady(runId, listener) {
+      if (!redis) return Promise.resolve(() => {});
+      return redis.subscribeReady(`run:${runId}`, (msg) => {
+        const parsed = Number(msg);
+        listener(Number.isFinite(parsed) ? parsed : 0);
+      });
+    },
+
     publishTenantRunUpdate(tenantId, runId) {
       redis?.publish(`tenant-runs:${tenantId}`, runId);
     },
@@ -55,6 +65,13 @@ export function createWakeupBus(redis?: RedisCoordinator): WakeupBus {
     subscribeTenantRuns(tenantId, listener) {
       if (!redis) return () => {};
       return redis.subscribe(`tenant-runs:${tenantId}`, (msg) => {
+        listener(msg);
+      });
+    },
+
+    subscribeTenantRunsReady(tenantId, listener) {
+      if (!redis) return Promise.resolve(() => {});
+      return redis.subscribeReady(`tenant-runs:${tenantId}`, (msg) => {
         listener(msg);
       });
     },
