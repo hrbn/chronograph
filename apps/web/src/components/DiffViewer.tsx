@@ -1,17 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { api } from "../api/client";
-
-function unwrapPayload(payload: unknown): unknown {
-  if (!payload || typeof payload !== "object") return payload;
-  const obj = { ...(payload as Record<string, unknown>) };
-  for (const key of ["input", "output", "payload", "nextInput"]) {
-    const val = obj[key] as { v?: number; encoding?: string; data?: unknown } | undefined;
-    if (val && typeof val === "object" && val.v === 1 && val.encoding === "superjson") {
-      obj[key] = val.data;
-    }
-  }
-  return obj;
-}
+import { decodeEventPayload, safeJsonStringify } from "../lib/decodePayload";
 
 export function DiffViewer({
   leftRunId,
@@ -85,7 +74,7 @@ export function DiffViewer({
                   </div>
                   <pre className="code-block">
                     {entry.leftEvent
-                      ? JSON.stringify(unwrapPayload(entry.leftEvent.payload), null, 2)
+                      ? safeJsonStringify(decodeEventPayload(entry.leftEvent.payload))
                       : "—"}
                   </pre>
                 </div>
@@ -95,7 +84,7 @@ export function DiffViewer({
                   </div>
                   <pre className="code-block">
                     {entry.rightEvent
-                      ? JSON.stringify(unwrapPayload(entry.rightEvent.payload), null, 2)
+                      ? safeJsonStringify(decodeEventPayload(entry.rightEvent.payload))
                       : "—"}
                   </pre>
                 </div>

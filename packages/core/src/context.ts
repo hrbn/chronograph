@@ -18,6 +18,20 @@ export interface ActivityCallOptions {
 
 export type DurationInput = number | `${number}ms` | `${number}s` | `${number}m` | `${number}h` | `${number}d`;
 
+export interface StandardSchemaLike<TOutput = unknown> {
+  readonly "~standard": {
+    readonly validate: (
+      value: unknown,
+    ) =>
+      | { readonly value: TOutput; readonly issues?: undefined }
+      | { readonly issues: ReadonlyArray<{ readonly message: string }> }
+      | Promise<
+          | { readonly value: TOutput; readonly issues?: undefined }
+          | { readonly issues: ReadonlyArray<{ readonly message: string }> }
+        >;
+  };
+}
+
 export interface WaitForSignalOptions {
   timeout?: DurationInput;
 }
@@ -45,6 +59,11 @@ export interface WorkflowContext {
 
   sleep(key: string, duration: DurationInput): Promise<void>;
 
+  waitForSignal<TPayload>(
+    signalName: string,
+    schema: StandardSchemaLike<TPayload>,
+    opts?: WaitForSignalOptions,
+  ): Promise<TPayload>;
   waitForSignal<TPayload = unknown>(
     signalName: string,
     opts?: WaitForSignalOptions,

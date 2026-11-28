@@ -215,7 +215,9 @@ export async function resolveApprovalDecision(
   const run = runRes.rows[0];
   if (!run) return { ok: false, conflict: "NOT_PENDING", wakeups: [] };
 
-  // 2. Lock & transition approval_requests
+  // 2. Lock & transition approval_requests inside a SAVEPOINT so any credential sign_count
+  // conflict rolls back the approval status atomically rather than committing partial state.
+  await client.query("SAVEPOINT sp_approval_resolve");
   const updRes = await client.query<{ scheduled_seq: number; command_id: string }>(
     `UPDATE chronograph.approval_requests
      SET status = $2,
@@ -236,7 +238,11 @@ export async function resolveApprovalDecision(
     ],
   );
   const approval = updRes.rows[0];
-  if (!approval) return { ok: false, conflict: "NOT_PENDING", wakeups: [] };
+  if (!approval) {
+    await client.query("ROLLBACK TO SAVEPOINT sp_approval_resolve");
+    await client.query("RELEASE SAVEPOINT sp_approval_resolve");
+    return { ok: false, conflict: "NOT_PENDING", wakeups: [] };
+  }
 
   if (opts.credentialUpdate) {
     const credUpd = await client.query(
@@ -250,9 +256,12 @@ export async function resolveApprovalDecision(
       ],
     );
     if (credUpd.rowCount === 0) {
+      await client.query("ROLLBACK TO SAVEPOINT sp_approval_resolve");
+      await client.query("RELEASE SAVEPOINT sp_approval_resolve");
       return { ok: false, conflict: "SIGN_COUNT_CONFLICT", wakeups: [] };
     }
   }
+  await client.query("RELEASE SAVEPOINT sp_approval_resolve");
 
   // 3. Cancel paired expiry timer
   await client.query(
@@ -302,6 +311,7 @@ export async function resolveApprovalDecision(
       queueName: run.queue_name,
       queueMode: run.is_shadow ? "shadow" : "live",
       taskType: "WORKFLOW_TURN",
+      runId: run.id,
     });
   }
 

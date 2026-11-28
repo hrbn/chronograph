@@ -16,7 +16,6 @@
   },
   "dependencies": {
     "@chronograph/protocol": "workspace:*",
-    "kysely": "^0.27.6",
     "pg": "^8.14.1"
   },
   "devDependencies": {

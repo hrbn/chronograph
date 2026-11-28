@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import type { WorkflowRunStatus } from "@chronograph/protocol";
@@ -40,8 +40,26 @@ export function RunsPage() {
         status: statusFilter,
         ...(workflowFilter.trim() ? { workflowName: workflowFilter.trim() } : {}),
       }),
-    refetchInterval: 2_500,
   });
+
+  // Live SSE updates for Run Explorer (debounced refresh; falls back automatically when Redis is degraded)
+  useEffect(() => {
+    const es = new EventSource("/v1/runs/stream", { withCredentials: true });
+    let invalidateTimer: ReturnType<typeof setTimeout> | null = null;
+    const onRunUpdated = () => {
+      if (invalidateTimer) return;
+      invalidateTimer = setTimeout(() => {
+        invalidateTimer = null;
+        void qc.invalidateQueries({ queryKey: ["runs"] });
+      }, 250);
+    };
+    es.addEventListener("run_updated", onRunUpdated);
+    return () => {
+      if (invalidateTimer) clearTimeout(invalidateTimer);
+      es.removeEventListener("run_updated", onRunUpdated);
+      es.close();
+    };
+  }, [qc]);
 
   const startMutation = useMutation({
     mutationFn: () =>

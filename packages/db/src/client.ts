@@ -1,6 +1,10 @@
-import { Kysely, PostgresDialect } from "kysely";
 import pg from "pg";
-import type { ChronographDatabase } from "./types.js";
+
+let poolWaitObserver: ((seconds: number) => void) | null = null;
+
+export function setDbPoolWaitObserver(observer: ((seconds: number) => void) | null): void {
+  poolWaitObserver = observer;
+}
 
 export function createPgPool(connectionString: string, max = 20): pg.Pool {
   return new pg.Pool({
@@ -11,10 +15,13 @@ export function createPgPool(connectionString: string, max = 20): pg.Pool {
   });
 }
 
-export function createKysely(pool: pg.Pool): Kysely<ChronographDatabase> {
-  return new Kysely<ChronographDatabase>({
-    dialect: new PostgresDialect({ pool }),
-  });
+async function connectObserved(pool: pg.Pool): Promise<pg.PoolClient> {
+  const startedAt = performance.now();
+  const client = await pool.connect();
+  if (poolWaitObserver) {
+    poolWaitObserver((performance.now() - startedAt) / 1000);
+  }
+  return client;
 }
 
 /**
@@ -34,7 +41,7 @@ export async function withTenantTx<T>(
   tenantId: string,
   fn: (client: pg.PoolClient) => Promise<T>,
 ): Promise<T> {
-  const client = await pool.connect();
+  const client = await connectObserved(pool);
   try {
     await client.query("BEGIN");
     await client.query("SELECT set_config('app.tenant_id', $1, true)", [tenantId]);
@@ -53,7 +60,7 @@ export async function withSystemTx<T>(
   pool: pg.Pool,
   fn: (client: pg.PoolClient) => Promise<T>,
 ): Promise<T> {
-  const client = await pool.connect();
+  const client = await connectObserved(pool);
   try {
     await client.query("BEGIN");
     const result = await fn(client);

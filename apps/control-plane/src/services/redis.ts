@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { Redis } from "ioredis";
 import type { ChronographMetrics } from "@chronograph/protocol/telemetry";
@@ -8,10 +9,7 @@ export interface RedisCoordinatorOptions {
   onError?: (err: unknown) => void;
 }
 
-interface MemoryRateBucket {
-  count: number;
-  resetAt: number;
-}
+const MAX_MEMORY_RATE_KEYS = 10_000;
 
 export class RedisCoordinator {
   private readonly pub: Redis | null;
@@ -19,7 +17,7 @@ export class RedisCoordinator {
   private readonly metrics: ChronographMetrics;
   private readonly localEmitter = new EventEmitter();
   private readonly channelRefCounts = new Map<string, number>();
-  private readonly memoryRateBuckets = new Map<string, MemoryRateBucket>();
+  private readonly memorySlidingWindows = new Map<string, number[]>();
   private pubReady = false;
   private subReady = false;
   private closed = false;
@@ -72,7 +70,6 @@ export class RedisCoordinator {
     this.sub.on("ready", () => {
       this.subReady = true;
       updateGauge();
-      // Re-subscribe all active channels on reconnect
       for (const ch of this.channelRefCounts.keys()) {
         void this.sub?.subscribe(ch).catch(() => {});
       }
@@ -114,7 +111,6 @@ export class RedisCoordinator {
   }
 
   publish(channel: string, message: string): void {
-    // Always notify in-process listeners immediately; fan out to Redis if healthy
     this.localEmitter.emit(channel, message);
     if (this.pub && this.pubReady) {
       void this.pub.publish(channel, message).catch(() => {
@@ -145,42 +141,68 @@ export class RedisCoordinator {
     };
   }
 
+  /**
+   * Sliding-window rate limiter backed by Redis ZSETs with automatic bounded
+   * in-memory sliding-window fallback whenever Redis is unconfigured or degraded.
+   */
   async checkRateLimit(
     key: string,
     limit: number,
     windowMs: number,
   ): Promise<{ allowed: boolean; remaining: number; resetMs: number }> {
+    const now = Date.now();
+    const cutoff = now - windowMs;
+
     if (this.pub && this.pubReady) {
       try {
-        const redisKey = `rl:${key}`;
-        const count = await this.pub.incr(redisKey);
-        if (count === 1) {
-          await this.pub.pexpire(redisKey, windowMs);
-        }
-        const ttl = await this.pub.pttl(redisKey);
+        const redisKey = `rl:sw:${key}`;
+        const member = `${now}:${randomUUID()}`;
+        const results = await this.pub
+          .multi()
+          .zremrangebyscore(redisKey, "-inf", cutoff)
+          .zadd(redisKey, now, member)
+          .zcard(redisKey)
+          .pexpire(redisKey, windowMs)
+          .exec();
+        const count = Number(results?.[2]?.[1] ?? 1);
         return {
           allowed: count <= limit,
           remaining: Math.max(0, limit - count),
-          resetMs: ttl > 0 ? ttl : windowMs,
+          resetMs: windowMs,
         };
       } catch {
         this.pubReady = false;
         this.metrics.redisDegraded.set(1);
-        // Fall through to in-memory fallback
+        // Fall through to bounded in-memory sliding window
       }
     }
 
-    const now = Date.now();
-    const existing = this.memoryRateBuckets.get(key);
-    if (!existing || existing.resetAt <= now) {
-      this.memoryRateBuckets.set(key, { count: 1, resetAt: now + windowMs });
-      return { allowed: true, remaining: Math.max(0, limit - 1), resetMs: windowMs };
+    if (this.memorySlidingWindows.size >= MAX_MEMORY_RATE_KEYS && !this.memorySlidingWindows.has(key)) {
+      for (const [k, timestamps] of this.memorySlidingWindows.entries()) {
+        const fresh = timestamps.filter((t) => t > cutoff);
+        if (fresh.length === 0) {
+          this.memorySlidingWindows.delete(k);
+        } else {
+          this.memorySlidingWindows.set(k, fresh);
+        }
+        if (this.memorySlidingWindows.size < MAX_MEMORY_RATE_KEYS) break;
+      }
+      if (this.memorySlidingWindows.size >= MAX_MEMORY_RATE_KEYS) {
+        const oldestKey = this.memorySlidingWindows.keys().next().value;
+        if (oldestKey !== undefined) this.memorySlidingWindows.delete(oldestKey);
+      }
     }
-    existing.count += 1;
+
+    const existing = this.memorySlidingWindows.get(key) ?? [];
+    const active = existing.filter((t) => t > cutoff);
+    active.push(now);
+    this.memorySlidingWindows.set(key, active);
+
+    const oldest = active[0] ?? now;
     return {
-      allowed: existing.count <= limit,
-      remaining: Math.max(0, limit - existing.count),
-      resetMs: Math.max(0, existing.resetAt - now),
+      allowed: active.length <= limit,
+      remaining: Math.max(0, limit - active.length),
+      resetMs: Math.max(0, oldest + windowMs - now),
     };
   }
 

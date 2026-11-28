@@ -6,7 +6,7 @@ Chronograph makes a deliberate architectural trade-off: **single-primary Postgre
 
 | Parameter | Measured Value |
 | --- | --- |
-| Measured At | `2026-12-22T09:28:29.504Z` |
+| Measured At | `2026-12-22T10:53:46.835Z` |
 | Host OS / Arch | `darwin/arm64` |
 | CPU | `Apple M5 Max` (18 cores) |
 | RAM | 48 GB |
@@ -24,14 +24,14 @@ Measures both the **direct-PostgreSQL repository path** (`SKIP LOCKED` + append-
 
 | Path | Workers | Window | Workflows/s | Transitions/s | Schedule-to-Start p50 | Schedule-to-Start p95 | Schedule-to-Start p99 | Commit p95 | Commit p99 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `direct-postgres` | 1 | 3s+12s | 26.3 | **314.4** | 1.34 ms | 1.54 ms | 2.39 ms | 2.4 ms | 3.19 ms |
-| `direct-postgres` | 4 | 3s+12s | 22.3 | **566.7** | 2.86 ms | 4.35 ms | 5.62 ms | 5.36 ms | 6.89 ms |
-| `direct-postgres` | 16 | 3s+12s | 10.8 | **1590.7** | 3.9 ms | 5.42 ms | 6.79 ms | 8.11 ms | 10.24 ms |
-| `direct-postgres` | 32 | 3s+12s | 4.5 | **1843.9** | 6.68 ms | 8.68 ms | 10.81 ms | 14.78 ms | 17.02 ms |
-| `control-plane-http` | 1 | 3s+12s | 14.9 | **179** | 1.24 ms | 2.05 ms | 2.62 ms | 2.05 ms | 2.62 ms |
-| `control-plane-http` | 4 | 3s+12s | 74.8 | **898** | 1.5 ms | 3.26 ms | 4.74 ms | 3.26 ms | 4.74 ms |
-| `control-plane-http` | 16 | 3s+12s | 82.3 | **988** | 1.48 ms | 2.63 ms | 3.95 ms | 2.63 ms | 3.95 ms |
-| `control-plane-http` | 32 | 3s+12s | 66.1 | **793** | 1.49 ms | 2.57 ms | 4.04 ms | 2.57 ms | 4.04 ms |
+| `direct-postgres` | 1 | 3s+12s | 25.7 | **308** | 13 ms | 18 ms | 23 ms | 3.1 ms | 3.64 ms |
+| `direct-postgres` | 4 | 3s+12s | 57.6 | **690.4** | 6 ms | 17 ms | 23 ms | 5.75 ms | 7.63 ms |
+| `direct-postgres` | 16 | 3s+12s | 96.6 | **1161.1** | 8 ms | 89 ms | 121 ms | 16.05 ms | 20.87 ms |
+| `direct-postgres` | 32 | 3s+12s | 98.7 | **1182.6** | 16 ms | 245 ms | 423 ms | 28.8 ms | 54.55 ms |
+| `control-plane-http` | 1 | 3s+12s | 9.2 | **110** | 4 ms | 14 ms | 251 ms | 5.15 ms | 7.65 ms |
+| `control-plane-http` | 4 | 3s+12s | 69.8 | **837** | 3 ms | 6 ms | 8 ms | 6.4 ms | 8.06 ms |
+| `control-plane-http` | 16 | 3s+12s | 64.6 | **775** | 11 ms | 20 ms | 25 ms | 30.16 ms | 34.18 ms |
+| `control-plane-http` | 32 | 3s+12s | 45.7 | **548** | 10 ms | 20 ms | 25 ms | 41.59 ms | 47.2 ms |
 
 ### Architectural Takeaway
 - **Direct-Postgres vs. Control-Plane HTTP**: The HTTP Worker RPC hop adds bounded serialization + Fastify routing overhead in exchange for zero DB credentials on workers and strict Ed25519 queue/mode isolation.
@@ -39,25 +39,25 @@ Measures both the **direct-PostgreSQL repository path** (`SKIP LOCKED` + append-
 
 ## B2 — Queue Bloat & Autovacuum Soak (`smoke`, 120s @ target 300 transitions/s)
 
-Immediate deletion of completed `task_queue` rows paired with aggressive per-table autovacuum (`autovacuum_vacuum_scale_factor = 0.02`, `autovacuum_analyze_scale_factor = 0.01`) and coarse `workflow_runs.updated_at` updates (preserving HOT updates) recorded **125,913 total transitions**, max `task_queue` dead tuples of **81,544**, and p99 commit latency drift of **-19%** (initial 7.86 ms -> final 6.37 ms).
+Immediate deletion of completed `task_queue` rows paired with aggressive per-table autovacuum (`autovacuum_vacuum_scale_factor = 0.02`, `autovacuum_analyze_scale_factor = 0.01`) and coarse `workflow_runs.updated_at` updates (preserving HOT updates) recorded **36,055 total transitions**, max `task_queue` dead tuples of **11,985**, and p99 commit latency drift of **10.6%** (initial 13.27 ms -> final 14.68 ms).
 
 | Elapsed (s) | Transitions/s | Commit p99 (ms) | `task_queue` Live Tuples | `task_queue` Dead Tuples | Table Size (KB) | Autovacuums | WAL (MB/s) |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 30 | 907.4 | 7.86 | 4785 | 77502 | 25896.0 | 3 | 2.77 |
-| 60 | 1107.4 | 6.29 | 4786 | 32028 | 18640.0 | 4 | 4.17 |
-| 90 | 1109.8 | 6.4 | 4787 | 81544 | 18640.0 | 4 | 3.47 |
-| 120 | 1071.7 | 6.37 | 4776 | 34953 | 18776.0 | 5 | 3.61 |
+| 30 | 300.8 | 13.27 | 2178 | 1728 | 19376.0 | 4 | 2.3 |
+| 60 | 300.5 | 14.75 | 5259 | 11626 | 19512.0 | 4 | 1.17 |
+| 90 | 300.6 | 14.88 | 8332 | 2216 | 19680.0 | 5 | 1.19 |
+| 120 | 299.7 | 14.68 | 11391 | 11985 | 19768.0 | 5 | 1.15 |
 
 ## B3 — Replay Depth Scaling (`db_fetch` vs. `js_replay`)
 
 Measures end-to-end history fetch (`run_fork_segments` indexed range join over `workflow_events`) versus pure JavaScript microtask-quiescence deterministic replay (`@chronograph/core`) from 10 to 5,000 steps.
 
-| Steps | Total Events | DB Fetch p50 (ms) | DB Fetch p95 (ms) | JS Replay p50 (ms) | JS Replay p95 (ms) | Total Replay p95 (ms) |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 10 | 21 | 1.48 | 11.25 | 0.03 | 0.44 | **11.7** |
-| 100 | 201 | 1.61 | 1.95 | 0.2 | 0.34 | **2.28** |
-| 1,000 | 2,001 | 7.51 | 10.99 | 8.88 | 15.41 | **26.39** |
-| 5,000 | 10,001 | 41.72 | 43.31 | 212.45 | 222.58 | **257.58** |
+| Steps | Total Events | DB Fetch p50 (ms) | DB Fetch p95 (ms) | HTTP Fetch p95 (ms) | JS Replay p50 (ms) | JS Replay p95 (ms) | Total Replay p95 (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10 | 21 | 1.39 | 8 | 51.48 | 0.25 | 0.75 | **8.75** |
+| 100 | 201 | 1.74 | 2.39 | 2.89 | 1.54 | 2.08 | **3.88** |
+| 1,000 | 2,001 | 6.48 | 8.35 | 13.38 | 17.29 | 19.22 | **26.82** |
+| 5,000 | 10,001 | 25.67 | 27.58 | 55.05 | 143.63 | 144.37 | **171.95** |
 
 - **Rollover Guidance**: Replay remains sub-100ms up to 1,000 steps and scales linearly thereafter; Chronograph emits a soft history-depth warning at 1,000 events and provides `ctx.continueAsNew(nextInput)` for long-running loops.
 
@@ -67,22 +67,22 @@ Measures end-to-end history fetch (`run_fork_segments` indexed range join over `
 | --- | ---: | ---: |
 | Timers Armed Simultaneously | 10,000 | 10,000 |
 | Concurrent Lock-Order-Safe Sweepers | 2 | 2 |
-| Total Drain Time | **3.63 s** | < 15 s |
-| Sustained Fire Rate | 2,752.8 timers/s | — |
-| Fire Lag p50 | 2442.11 ms | — |
-| Fire Lag p95 | 3523.93 ms | — |
-| Fire Lag p99 | 3583.48 ms | — |
+| Total Drain Time | **6.19 s** | < 15 s |
+| Sustained Fire Rate | 1,616.6 timers/s | — |
+| Fire Lag p50 | 4453.71 ms | — |
+| Fire Lag p95 | 5876.8 ms | — |
+| Fire Lag p99 | 6136.81 ms | — |
 
 ## B5 — Chaos Failover Recovery (100 Active Workflows + Periodic ECS Worker Kills)
 
 | Metric | Measured Value | Target SLO |
 | --- | ---: | ---: |
 | Workflows Completed | **100 / 100** | 100% |
-| ECS `StopTask` Kills Injected | 3 | Periodic every 10s |
+| ECS `StopTask` Kills Injected | 2 | Periodic every 10s |
 | Duplicate Event Sequences | **0** | 0 |
 | Duplicate `ACTIVITY_COMPLETED` Events | **0** | 0 |
 | Dead-Lettered Tasks | **0** | 0 |
-| Total Batch Elapsed Time | 35.21 s | Lease TTL 5s |
+| Total Batch Elapsed Time | 18.34 s | Lease TTL 5s |
 
 ## Operational Comparison: Chronograph vs. Production Temporal
 

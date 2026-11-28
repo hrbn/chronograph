@@ -1,9 +1,14 @@
 import { pathToFileURL } from "node:url";
 import Fastify, { type FastifyInstance } from "fastify";
 import type pg from "pg";
-import { createPgPool, type WakeupHint } from "@chronograph/db";
-import { createChronographMetrics, type ChronographMetrics } from "@chronograph/protocol/telemetry";
+import { createPgPool, setDbPoolWaitObserver, type WakeupHint } from "@chronograph/db";
+import {
+  createChronographMetrics,
+  initOtelSdk,
+  type ChronographMetrics,
+} from "@chronograph/protocol/telemetry";
 import { loadSchedulerConfig, type SchedulerConfig } from "./config.js";
+import { registerHealthRoutes } from "./routes/health.js";
 import { LeaseReaper } from "./scheduler/lease-reaper.js";
 import { SignalSweeper } from "./scheduler/signal-sweeper.js";
 import { TimerSweeper } from "./scheduler/timer-sweeper.js";
@@ -36,6 +41,7 @@ export async function startScheduler(opts: StartSchedulerOptions = {}): Promise<
   const systemPool = opts.systemPool ?? createPgPool(config.DATABASE_URL_SYSTEM, 10);
   const ownsPool = !opts.systemPool;
   const metrics = opts.metrics ?? createChronographMetrics();
+  setDbPoolWaitObserver((seconds) => metrics.dbPoolWaitSeconds.observe(seconds));
 
   const redis = new RedisCoordinator({
     ...(config.REDIS_URL !== undefined ? { redisUrl: config.REDIS_URL } : {}),
@@ -57,19 +63,7 @@ export async function startScheduler(opts: StartSchedulerOptions = {}): Promise<
     logger: { level: config.LOG_LEVEL },
   });
 
-  metricsApp.get("/livez", async () => ({ status: "ok" }));
-  metricsApp.get("/readyz", async (_req, reply) => {
-    try {
-      await systemPool.query("SELECT 1");
-      return { status: "ready" };
-    } catch (err) {
-      return reply.code(503).send({ status: "unready", error: String(err) });
-    }
-  });
-  metricsApp.get("/metrics", async (_req, reply) => {
-    reply.header("content-type", metrics.registry.contentType);
-    return metrics.registry.metrics();
-  });
+  registerHealthRoutes(metricsApp, { apiPool: systemPool, metrics });
 
   const onError = (scope: string) => (err: unknown) => {
     metricsApp.log.error({ err, scope }, "Scheduler sweep error");
@@ -154,10 +148,12 @@ const isDirectEntry =
   process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
 
 if (isDirectEntry) {
+  const otel = initOtelSdk("chronograph-scheduler");
   startScheduler()
     .then((handle) => {
       const shutdown = async () => {
         await handle.stop();
+        await otel.shutdown();
         process.exit(0);
       };
       process.on("SIGINT", () => void shutdown());

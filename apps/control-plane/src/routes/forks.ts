@@ -8,21 +8,18 @@ import {
   withTenantTx,
 } from "@chronograph/db";
 import {
-  defaultPayloadCodec,
-  EncodedPayloadSchema,
+  coerceEncodedPayload,
   ForkRunRequestSchema,
-  type EncodedPayload,
+  isUuid,
 } from "@chronograph/protocol";
-import { enforcePrincipal, type PrincipalResolver } from "../plugins/csrf-rbac.js";
+import { getTracer, injectTraceContext, withLinkedSpan } from "@chronograph/protocol/telemetry";
+import {
+  ALL_READ_ROLES,
+  enforcePrincipal,
+  OPERATOR_ROLES,
+  type PrincipalResolver,
+} from "../plugins/csrf-rbac.js";
 import type { WakeupBus } from "../services/wakeup.js";
-
-const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-function ensureEncoded(value: unknown): EncodedPayload {
-  const parsed = EncodedPayloadSchema.safeParse(value);
-  if (parsed.success) return parsed.data;
-  return defaultPayloadCodec.encode(value);
-}
 
 export interface ForkRoutesDeps {
   apiPool: pg.Pool;
@@ -32,12 +29,9 @@ export interface ForkRoutesDeps {
 
 export function registerForkRoutes(app: FastifyInstance, deps: ForkRoutesDeps): void {
   app.post<{ Params: { id: string } }>("/v1/runs/:id/fork", async (req, reply) => {
-    const principal = await enforcePrincipal(deps.resolvePrincipal, req, reply, [
-      "operator",
-      "tenant_admin",
-    ]);
+    const principal = await enforcePrincipal(deps.resolvePrincipal, req, reply, OPERATOR_ROLES);
     if (!principal) return;
-    if (!UUID_REGEX.test(req.params.id)) {
+    if (!isUuid(req.params.id)) {
       return reply.code(400).send({ error: "Invalid parent run ID format" });
     }
 
@@ -48,29 +42,44 @@ export function registerForkRoutes(app: FastifyInstance, deps: ForkRoutesDeps): 
     const body = parsed.data;
 
     try {
-      const result = await withTenantTx(deps.apiPool, principal.tenantId, async (c) => {
-        const parent = await getWorkflowRun(c, req.params.id);
-        if (!parent) return null;
+      const result = await withLinkedSpan(
+        getTracer("chronograph-control-plane"),
+        "chronograph.run.fork",
+        {
+          attributes: {
+            "chronograph.parent_run_id": req.params.id,
+            "chronograph.forked_from_seq": body.forkedFromSeq,
+          },
+        },
+        async () => {
+          const traceContext = injectTraceContext();
+          return withTenantTx(deps.apiPool, principal.tenantId, async (c) => {
+            const parent = await getWorkflowRun(c, req.params.id);
+            if (!parent) return null;
 
-        return createShadowFork(c, {
-          parentRunId: req.params.id,
-          forkedFromSeq: body.forkedFromSeq,
-          actorId: principal.actorId,
-          ...(body.stepOverride !== undefined
-            ? { stepOverride: ensureEncoded(body.stepOverride) }
-            : {}),
-          ...(body.syntheticSignals !== undefined
-            ? {
-                syntheticSignals: body.syntheticSignals.map((s) => ({
-                  signalName: s.signalName,
-                  payload: ensureEncoded(s.payload),
-                })),
-              }
-            : {}),
-          activityMocks: body.activityMocks,
-          ...(body.reason !== undefined ? { reason: body.reason } : {}),
-        });
-      });
+            return createShadowFork(c, {
+              parentRunId: req.params.id,
+              forkedFromSeq: body.forkedFromSeq,
+              ...(body.overrideSeq !== undefined ? { overrideSeq: body.overrideSeq } : {}),
+              actorId: principal.actorId,
+              ...(body.stepOverride !== undefined
+                ? { stepOverride: coerceEncodedPayload(body.stepOverride) }
+                : {}),
+              ...(body.syntheticSignals !== undefined
+                ? {
+                    syntheticSignals: body.syntheticSignals.map((s) => ({
+                      signalName: s.signalName,
+                      payload: coerceEncodedPayload(s.payload),
+                    })),
+                  }
+                : {}),
+              activityMocks: body.activityMocks,
+              ...(body.reason !== undefined ? { reason: body.reason } : {}),
+              traceContext,
+            });
+          });
+        },
+      );
 
       if (!result) {
         return reply.code(404).send({ error: "Parent run not found" });
@@ -78,6 +87,7 @@ export function registerForkRoutes(app: FastifyInstance, deps: ForkRoutesDeps): 
 
       deps.wakeupBus.publish([result.wakeup]);
       deps.wakeupBus.publishRunEvent(result.runId, result.lastSeq);
+      deps.wakeupBus.publishTenantRunUpdate(principal.tenantId, result.runId);
 
       return reply.code(201).send({
         runId: result.runId,
@@ -95,14 +105,9 @@ export function registerForkRoutes(app: FastifyInstance, deps: ForkRoutesDeps): 
   app.get<{ Params: { id: string; otherId: string } }>(
     "/v1/runs/:id/diff/:otherId",
     async (req, reply) => {
-      const principal = await enforcePrincipal(deps.resolvePrincipal, req, reply, [
-        "viewer",
-        "operator",
-        "finance_approver",
-        "tenant_admin",
-      ]);
+      const principal = await enforcePrincipal(deps.resolvePrincipal, req, reply, ALL_READ_ROLES);
       if (!principal) return;
-      if (!UUID_REGEX.test(req.params.id) || !UUID_REGEX.test(req.params.otherId)) {
+      if (!isUuid(req.params.id) || !isUuid(req.params.otherId)) {
         return reply.code(400).send({ error: "Invalid run ID format" });
       }
 

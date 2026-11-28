@@ -1,6 +1,11 @@
 import type pg from "pg";
 import { sweepDueTimersBatch, type WakeupHint } from "@chronograph/db";
-import type { ChronographMetrics } from "@chronograph/protocol/telemetry";
+import {
+  getTracer,
+  withLinkedSpan,
+  type ChronographMetrics,
+} from "@chronograph/protocol/telemetry";
+import { sleepAbortable } from "./sleep.js";
 
 export interface TimerSweeperOptions {
   pool: pg.Pool;
@@ -40,6 +45,21 @@ export class TimerSweeper {
     this.metrics.schedulerLastTickTimestampSeconds.set(Date.now() / 1000);
     if (res.firedCount > 0) {
       this.metrics.timerFireLagSeconds.observe(res.maxLagMs / 1000);
+      const tracer = getTracer("chronograph-scheduler");
+      for (const t of res.firedTimers) {
+        await withLinkedSpan(
+          tracer,
+          "chronograph.scheduler.timer_fired",
+          {
+            links: [t.traceContext],
+            attributes: {
+              "chronograph.run_id": t.runId,
+              "chronograph.timer_kind": t.kind,
+            },
+          },
+          async () => {},
+        );
+      }
     }
     if (res.wakeups.length > 0) {
       await this.onWakeups(res.wakeups);
@@ -73,7 +93,6 @@ export class TimerSweeper {
       try {
         const res = await this.runOnce();
         if (res.candidateCount >= this.batchSize) {
-          // Full batch — drain immediately with 0 ms delay
           idleMs = this.minIdleMs;
           continue;
         }
@@ -91,20 +110,4 @@ export class TimerSweeper {
       await sleepAbortable(idleMs, signal);
     }
   }
-}
-
-function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
-  if (signal.aborted) return Promise.resolve();
-  return new Promise((resolve) => {
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    timer.unref?.();
-    const onAbort = () => {
-      clearTimeout(timer);
-      resolve();
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
 }

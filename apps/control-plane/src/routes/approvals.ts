@@ -12,13 +12,20 @@ import {
   resolveApprovalDecision,
   withTenantTx,
 } from "@chronograph/db";
-import { ApprovalChallengeRequestSchema, ApprovalDecideRequestSchema } from "@chronograph/protocol";
-import type { ChronographMetrics } from "@chronograph/protocol/telemetry";
-import { enforcePrincipal, type PrincipalResolver } from "../plugins/csrf-rbac.js";
+import {
+  ApprovalChallengeRequestSchema,
+  ApprovalDecideRequestSchema,
+  isUuid,
+} from "@chronograph/protocol";
+import {
+  getTracer,
+  injectTraceContext,
+  withLinkedSpan,
+  type ChronographMetrics,
+} from "@chronograph/protocol/telemetry";
+import { ALL_READ_ROLES, enforcePrincipal, type PrincipalResolver } from "../plugins/csrf-rbac.js";
 import type { WakeupBus } from "../services/wakeup.js";
 import type { WebAuthnService } from "../services/webauthn.js";
-
-const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const RegisterVerifyBodySchema = z.object({
   challengeId: z.string().uuid(),
@@ -127,12 +134,7 @@ export function registerApprovalRoutes(app: FastifyInstance, deps: ApprovalRoute
 
   // 3. List approvals (excludes shadow approvals by default)
   app.get("/v1/approvals", async (req, reply) => {
-    const principal = await enforcePrincipal(deps.resolvePrincipal, req, reply, [
-      "viewer",
-      "operator",
-      "finance_approver",
-      "tenant_admin",
-    ]);
+    const principal = await enforcePrincipal(deps.resolvePrincipal, req, reply, ALL_READ_ROLES);
     if (!principal) return;
 
     const parsed = ListApprovalsQuerySchema.safeParse(req.query);
@@ -152,14 +154,9 @@ export function registerApprovalRoutes(app: FastifyInstance, deps: ApprovalRoute
 
   // 4. Get single approval
   app.get<{ Params: { id: string } }>("/v1/approvals/:id", async (req, reply) => {
-    const principal = await enforcePrincipal(deps.resolvePrincipal, req, reply, [
-      "viewer",
-      "operator",
-      "finance_approver",
-      "tenant_admin",
-    ]);
+    const principal = await enforcePrincipal(deps.resolvePrincipal, req, reply, ALL_READ_ROLES);
     if (!principal) return;
-    if (!UUID_REGEX.test(req.params.id)) {
+    if (!isUuid(req.params.id)) {
       return reply.code(400).send({ error: "Invalid approval ID format" });
     }
 
@@ -176,7 +173,7 @@ export function registerApprovalRoutes(app: FastifyInstance, deps: ApprovalRoute
   app.post<{ Params: { id: string } }>("/v1/approvals/:id/challenge", async (req, reply) => {
     const principal = await enforcePrincipal(deps.resolvePrincipal, req, reply);
     if (!principal) return;
-    if (!UUID_REGEX.test(req.params.id)) {
+    if (!isUuid(req.params.id)) {
       return reply.code(400).send({ error: "Invalid approval ID format" });
     }
 
@@ -253,7 +250,7 @@ export function registerApprovalRoutes(app: FastifyInstance, deps: ApprovalRoute
   app.post<{ Params: { id: string } }>("/v1/approvals/:id/decide", async (req, reply) => {
     const principal = await enforcePrincipal(deps.resolvePrincipal, req, reply);
     if (!principal) return;
-    if (!UUID_REGEX.test(req.params.id)) {
+    if (!isUuid(req.params.id)) {
       return reply.code(400).send({ error: "Invalid approval ID format" });
     }
 
@@ -367,15 +364,30 @@ export function registerApprovalRoutes(app: FastifyInstance, deps: ApprovalRoute
       };
     }
 
-    const resolveRes = await withTenantTx(deps.apiPool, principal.tenantId, (c) =>
-      resolveApprovalDecision(c, {
-        approvalId: precheck.approval.id,
-        actorId: principal.userId,
-        decision: body.decision,
-        reason: body.reason ?? null,
-        receipt,
-        ...(credentialUpdate !== undefined ? { credentialUpdate } : {}),
-      }),
+    const resolveRes = await withLinkedSpan(
+      getTracer("chronograph-control-plane"),
+      "chronograph.approval.decide",
+      {
+        attributes: {
+          "chronograph.approval_id": precheck.approval.id,
+          "chronograph.run_id": precheck.approval.runId,
+          "chronograph.decision": body.decision,
+        },
+      },
+      async () => {
+        const traceCtx = injectTraceContext();
+        return withTenantTx(deps.apiPool, principal.tenantId, (c) =>
+          resolveApprovalDecision(c, {
+            approvalId: precheck.approval.id,
+            actorId: principal.userId,
+            decision: body.decision,
+            reason: body.reason ?? null,
+            receipt,
+            traceContext: traceCtx,
+            ...(credentialUpdate !== undefined ? { credentialUpdate } : {}),
+          }),
+        );
+      },
     );
 
     if (!resolveRes.ok) {
@@ -384,6 +396,7 @@ export function registerApprovalRoutes(app: FastifyInstance, deps: ApprovalRoute
 
     deps.wakeupBus.publish(resolveRes.wakeups);
     deps.wakeupBus.publishRunEvent(precheck.approval.runId, 0);
+    deps.wakeupBus.publishTenantRunUpdate(principal.tenantId, precheck.approval.runId);
 
     return {
       ok: true,

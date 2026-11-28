@@ -1,10 +1,10 @@
 import type { FastifyInstance } from "fastify";
 import type pg from "pg";
 import { getWorkflowRun, listRunEvents, withTenantTx } from "@chronograph/db";
-import { enforcePrincipal, type PrincipalResolver } from "../plugins/csrf-rbac.js";
+import { isUuid } from "@chronograph/protocol";
+import { ALL_READ_ROLES, enforcePrincipal, type PrincipalResolver } from "../plugins/csrf-rbac.js";
 import type { WakeupBus } from "../services/wakeup.js";
 
-const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const TERMINAL_EVENT_TYPES = new Set([
   "WORKFLOW_COMPLETED",
   "WORKFLOW_FAILED",
@@ -24,18 +24,63 @@ export function registerSseRoutes(app: FastifyInstance, deps: SseRoutesDeps): vo
   const heartbeatMs = deps.heartbeatIntervalMs ?? 15_000;
   const fallbackPollMs = deps.degradedPollIntervalMs ?? 1_000;
 
+  // Tenant-wide Run Explorer live SSE notifications
+  app.get("/v1/runs/stream", async (req, reply) => {
+    const principal = await enforcePrincipal(deps.resolvePrincipal, req, reply, ALL_READ_ROLES);
+    if (!principal) return;
+
+    reply.hijack();
+    reply.raw.writeHead(200, {
+      "content-type": "text/event-stream; charset=utf-8",
+      "cache-control": "no-cache, no-transform",
+      connection: "keep-alive",
+      "x-accel-buffering": "no",
+    });
+
+    let closed = false;
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      unsub();
+      clearInterval(hbTimer);
+      clearInterval(pollTimer);
+      if (!reply.raw.writableEnded) {
+        reply.raw.end();
+      }
+    };
+
+    const unsub = deps.wakeupBus.subscribeTenantRuns(principal.tenantId, (runId) => {
+      if (!closed && !reply.raw.writableEnded) {
+        reply.raw.write(`event: run_updated\ndata: ${JSON.stringify({ runId })}\n\n`);
+      }
+    });
+
+    const hbTimer = setInterval(() => {
+      if (!closed && !reply.raw.writableEnded) {
+        reply.raw.write(": heartbeat\n\n");
+      }
+    }, heartbeatMs);
+    hbTimer.unref?.();
+
+    const pollTimer = setInterval(() => {
+      if (!closed && deps.wakeupBus.isRedisDegraded() && !reply.raw.writableEnded) {
+        reply.raw.write(`event: run_updated\ndata: ${JSON.stringify({ runId: "*" })}\n\n`);
+      }
+    }, fallbackPollMs);
+    pollTimer.unref?.();
+
+    req.raw.on("close", cleanup);
+    req.raw.on("error", cleanup);
+    reply.raw.write(`event: connected\ndata: {}\n\n`);
+  });
+
   app.get<{
     Params: { id: string };
     Querystring: { afterSeq?: string; closeOnTerminal?: string };
   }>("/v1/runs/:id/stream", async (req, reply) => {
-    const principal = await enforcePrincipal(deps.resolvePrincipal, req, reply, [
-      "viewer",
-      "operator",
-      "finance_approver",
-      "tenant_admin",
-    ]);
+    const principal = await enforcePrincipal(deps.resolvePrincipal, req, reply, ALL_READ_ROLES);
     if (!principal) return;
-    if (!UUID_REGEX.test(req.params.id)) {
+    if (!isUuid(req.params.id)) {
       return reply.code(400).send({ error: "Invalid run ID format" });
     }
 
@@ -129,7 +174,7 @@ export function registerSseRoutes(app: FastifyInstance, deps: SseRoutesDeps): vo
     }, heartbeatMs);
     hbTimer.unref?.();
 
-    // 3. 1s DB fallback poll whenever Redis is degraded (or as low-frequency safety net)
+    // 3. 1s DB fallback poll whenever Redis is degraded
     const pollTimer = setInterval(() => {
       if (!closed && deps.wakeupBus.isRedisDegraded()) {
         void flushFromDb();

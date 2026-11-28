@@ -121,12 +121,12 @@ export function renderBenchmarksMarkdown(bundle: BenchmarkBundle): string {
     );
     lines.push("");
     lines.push(
-      "| Steps | Total Events | DB Fetch p50 (ms) | DB Fetch p95 (ms) | JS Replay p50 (ms) | JS Replay p95 (ms) | Total Replay p95 (ms) |",
+      "| Steps | Total Events | DB Fetch p50 (ms) | DB Fetch p95 (ms) | HTTP Fetch p95 (ms) | JS Replay p50 (ms) | JS Replay p95 (ms) | Total Replay p95 (ms) |",
     );
-    lines.push("| ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+    lines.push("| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
     for (const d of bundle.b3.depths) {
       lines.push(
-        `| ${d.steps.toLocaleString()} | ${d.totalEvents.toLocaleString()} | ${d.dbFetchP50Ms} | ${d.dbFetchP95Ms} | ${d.jsReplayP50Ms} | ${d.jsReplayP95Ms} | **${d.totalP95Ms}** |`,
+        `| ${d.steps.toLocaleString()} | ${d.totalEvents.toLocaleString()} | ${d.dbFetchP50Ms} | ${d.dbFetchP95Ms} | ${d.httpFetchP95Ms !== undefined ? d.httpFetchP95Ms : "—"} | ${d.jsReplayP50Ms} | ${d.jsReplayP95Ms} | **${d.totalP95Ms}** |`,
       );
     }
     lines.push("");

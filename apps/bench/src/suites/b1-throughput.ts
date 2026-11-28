@@ -12,6 +12,7 @@ import {
   ChronographWorker,
   createClientCredentialsAuthProvider,
   HttpWorkerTransport,
+  type WorkerTransport,
 } from "@chronograph/worker";
 import { z } from "zod";
 
@@ -62,91 +63,131 @@ async function runDirectPostgresTier(opts: {
 
   let workflowsCompleted = 0;
   let transitionsCompleted = 0;
+  let inFlightRuns = 0;
+  const maxInFlight = Math.max(opts.workers * 2, 4);
+  const stepsScheduledByRun = new Map<string, number>();
   const schedToStartSamples: number[] = [];
   const commitSamples: number[] = [];
+
+  const startNewRun = async (workerIdx: number) => {
+    const wfId = `b1-${workerIdx}-${randomUUID().slice(0, 8)}`;
+    const tStart = performance.now();
+    const res = await opts.apiPool.query<{ run_id: string }>(
+      "SELECT run_id FROM chronograph.start_run_v1($1, 'default', 'bench-5step', $2, $3, $4, $5::jsonb, NULL)",
+      [opts.tenantId, wfId, queueName, `idem-${wfId}`, encodedStr],
+    );
+    const runId = res.rows[0]!.run_id;
+    stepsScheduledByRun.set(runId, 0);
+    inFlightRuns += 1;
+    if (Date.now() >= measureStartMs) {
+      transitionsCompleted += 1;
+      commitSamples.push(performance.now() - tStart);
+    }
+  };
 
   const runWorkerLoop = async (workerIdx: number) => {
     const workerId = `b1-pg-w${workerIdx}`;
     while (Date.now() < endMs) {
-      const wfId = `b1-${workerIdx}-${randomUUID().slice(0, 8)}`;
-      const tStart = performance.now();
-      const startRes = await opts.apiPool.query<{ run_id: string }>(
-        "SELECT run_id FROM chronograph.start_run_v1($1, 'default', 'bench-5step', $2, $3, $4, $5::jsonb, NULL)",
-        [opts.tenantId, wfId, queueName, `idem-${wfId}`, encodedStr],
-      );
-      const runId = startRes.rows[0]!.run_id;
-      const inMeasure = Date.now() >= measureStartMs;
-      if (inMeasure) {
-        transitionsCompleted += 1;
-        commitSamples.push(performance.now() - tStart);
+      if (inFlightRuns < maxInFlight) {
+        await startNewRun(workerIdx);
       }
 
-      // 5 sequential steps: each step = WORKFLOW_TURN -> SCHEDULE_ACTIVITY -> ACTIVITY -> COMPLETE
-      for (let step = 0; step < 5; step++) {
-        const turnClaimT0 = performance.now();
-        const turns = await withTenantTx(opts.apiPool, opts.tenantId, (c) =>
-          claimTaskBatch(c, {
-            tenantId: opts.tenantId,
-            namespace: "default",
-            queueName,
-            queueMode: "live",
-            taskType: "WORKFLOW_TURN",
-            limit: 1,
-            leaseDurationMs: 15_000,
-            workerId,
-          }),
-        );
-        const turn = turns[0];
-        if (!turn) break;
-        if (Date.now() >= measureStartMs) {
-          schedToStartSamples.push(performance.now() - turnClaimT0);
+      // Claim and process ANY ready WORKFLOW_TURN on the shared queue (never dropping other runs)
+      const turns = await withTenantTx(opts.apiPool, opts.tenantId, (c) =>
+        claimTaskBatch(c, {
+          tenantId: opts.tenantId,
+          namespace: "default",
+          queueName,
+          queueMode: "live",
+          taskType: "WORKFLOW_TURN",
+          limit: 2,
+          leaseDurationMs: 15_000,
+          workerId,
+        }),
+      );
+
+      for (const turn of turns) {
+        if (Date.now() >= measureStartMs && turn.scheduledAt && turn.serverNow) {
+          const lagMs = Math.max(
+            0,
+            new Date(turn.serverNow).getTime() - new Date(turn.scheduledAt).getTime(),
+          );
+          schedToStartSamples.push(lagMs);
         }
 
+        const stepIdx = stepsScheduledByRun.get(turn.runId) ?? 0;
         const tc0 = performance.now();
-        await withTenantTx(opts.apiPool, opts.tenantId, (c) =>
-          completeWorkflowTurn(c, turn.id, {
-            taskType: "WORKFLOW_TURN",
-            fenceToken: turn.fenceToken,
-            expectedLastSeq: turn.lastSeq,
-            workerBuildId: "bench-v1",
-            outcome: "SUSPEND",
-            hasRaceResolution: false,
-            commands: [
-              {
-                type: "SCHEDULE_ACTIVITY",
-                commandId: `root/act:${step}:bench-step`,
-                activityName: "bench-step",
-                input: payload,
-                maxAttempts: 3,
-                timeoutMs: 10_000,
-              },
-            ],
-          }),
-        );
-        if (Date.now() >= measureStartMs) {
-          transitionsCompleted += 1;
-          commitSamples.push(performance.now() - tc0);
+        if (stepIdx < 5) {
+          stepsScheduledByRun.set(turn.runId, stepIdx + 1);
+          await withTenantTx(opts.apiPool, opts.tenantId, (c) =>
+            completeWorkflowTurn(c, turn.id, {
+              taskType: "WORKFLOW_TURN",
+              fenceToken: turn.fenceToken,
+              expectedLastSeq: turn.lastSeq,
+              workerBuildId: "bench-v1",
+              outcome: "SUSPEND",
+              hasRaceResolution: false,
+              commands: [
+                {
+                  type: "SCHEDULE_ACTIVITY",
+                  commandId: `root/act:${stepIdx}:bench-step`,
+                  activityName: "bench-step",
+                  input: payload,
+                  maxAttempts: 3,
+                  timeoutMs: 10_000,
+                },
+              ],
+            }),
+          );
+          if (Date.now() >= measureStartMs) {
+            transitionsCompleted += 1;
+            commitSamples.push(performance.now() - tc0);
+          }
+        } else {
+          await withTenantTx(opts.apiPool, opts.tenantId, (c) =>
+            completeWorkflowTurn(c, turn.id, {
+              taskType: "WORKFLOW_TURN",
+              fenceToken: turn.fenceToken,
+              expectedLastSeq: turn.lastSeq,
+              workerBuildId: "bench-v1",
+              outcome: "COMPLETE",
+              hasRaceResolution: false,
+              commands: [],
+              output: payload,
+            }),
+          );
+          stepsScheduledByRun.delete(turn.runId);
+          inFlightRuns = Math.max(0, inFlightRuns - 1);
+          if (Date.now() >= measureStartMs) {
+            transitionsCompleted += 1;
+            workflowsCompleted += 1;
+            commitSamples.push(performance.now() - tc0);
+          }
         }
+      }
 
-        const actClaimT0 = performance.now();
-        const acts = await withTenantTx(opts.apiPool, opts.tenantId, (c) =>
-          claimTaskBatch(c, {
-            tenantId: opts.tenantId,
-            namespace: "default",
-            queueName,
-            queueMode: "live",
-            taskType: "ACTIVITY",
-            limit: 1,
-            leaseDurationMs: 15_000,
-            workerId,
-          }),
-        );
-        const act = acts[0];
-        if (!act) break;
-        if (Date.now() >= measureStartMs) {
-          schedToStartSamples.push(performance.now() - actClaimT0);
+      // Claim and complete ANY ready ACTIVITY on the shared queue
+      const acts = await withTenantTx(opts.apiPool, opts.tenantId, (c) =>
+        claimTaskBatch(c, {
+          tenantId: opts.tenantId,
+          namespace: "default",
+          queueName,
+          queueMode: "live",
+          taskType: "ACTIVITY",
+          limit: 2,
+          leaseDurationMs: 15_000,
+          workerId,
+        }),
+      );
+
+      for (const act of acts) {
+        if (Date.now() >= measureStartMs && act.scheduledAt && act.serverNow) {
+          const lagMs = Math.max(
+            0,
+            new Date(act.serverNow).getTime() - new Date(act.scheduledAt).getTime(),
+          );
+          schedToStartSamples.push(lagMs);
         }
-
         const ac0 = performance.now();
         await withTenantTx(opts.apiPool, opts.tenantId, (c) =>
           completeActivityTask(c, act.id, {
@@ -159,41 +200,6 @@ async function runDirectPostgresTier(opts: {
         if (Date.now() >= measureStartMs) {
           transitionsCompleted += 1;
           commitSamples.push(performance.now() - ac0);
-        }
-      }
-
-      // Final completion turn
-      const finalTurns = await withTenantTx(opts.apiPool, opts.tenantId, (c) =>
-        claimTaskBatch(c, {
-          tenantId: opts.tenantId,
-          namespace: "default",
-          queueName,
-          queueMode: "live",
-          taskType: "WORKFLOW_TURN",
-          limit: 1,
-          leaseDurationMs: 15_000,
-          workerId,
-        }),
-      );
-      const finalTurn = finalTurns[0];
-      if (finalTurn && finalTurn.runId === runId) {
-        const fc0 = performance.now();
-        await withTenantTx(opts.apiPool, opts.tenantId, (c) =>
-          completeWorkflowTurn(c, finalTurn.id, {
-            taskType: "WORKFLOW_TURN",
-            fenceToken: finalTurn.fenceToken,
-            expectedLastSeq: finalTurn.lastSeq,
-            workerBuildId: "bench-v1",
-            outcome: "COMPLETE",
-            hasRaceResolution: false,
-            commands: [],
-            output: payload,
-          }),
-        );
-        if (Date.now() >= measureStartMs) {
-          transitionsCompleted += 1;
-          workflowsCompleted += 1;
-          commitSamples.push(performance.now() - fc0);
         }
       }
     }
@@ -261,14 +267,50 @@ async function runControlPlaneHttpTier(opts: {
     workerBuildId: "bench-http-v1",
   });
 
+  const measureStartMs = Date.now() + opts.warmupSec * 1_000;
+  const endMs = measureStartMs + opts.measureSec * 1_000;
+  const schedToStartSamples: number[] = [];
+  const commitSamples: number[] = [];
+
+  const wrapInstrumentedTransport = (inner: WorkerTransport): WorkerTransport => ({
+    async claimTasks(req) {
+      const res = await inner.claimTasks(req);
+      if (Date.now() >= measureStartMs) {
+        for (const t of res.tasks) {
+          if (t.scheduledAt && t.serverNow) {
+            const lagMs = Math.max(
+              0,
+              new Date(t.serverNow).getTime() - new Date(t.scheduledAt).getTime(),
+            );
+            schedToStartSamples.push(lagMs);
+          }
+        }
+      }
+      return res;
+    },
+    getRunEvents: (runId, afterSeq) => inner.getRunEvents(runId, afterSeq),
+    heartbeatTask: (taskId, req) => inner.heartbeatTask(taskId, req),
+    async completeTask(taskId, req) {
+      const t0 = performance.now();
+      const res = await inner.completeTask(taskId, req);
+      if (Date.now() >= measureStartMs && res.status >= 200 && res.status < 300) {
+        commitSamples.push(performance.now() - t0);
+      }
+      return res;
+    },
+    failTask: (taskId, req) => inner.failTask(taskId, req),
+    releaseTask: (taskId, req) => inner.releaseTask(taskId, req),
+    close: () => inner.close(),
+  });
+
   const workerInstances: ChronographWorker[] = [];
   for (let i = 0; i < opts.workers; i++) {
-    const transport = new HttpWorkerTransport({
+    const rawTransport = new HttpWorkerTransport({
       baseUrl: opts.controlPlaneUrl,
       getHeaders: () => authProvider.getHeaders(),
     });
     const w = new ChronographWorker({
-      transport,
+      transport: wrapInstrumentedTransport(rawTransport),
       queueName,
       queueMode: "live",
       workerId: `b1-http-w${i}`,
@@ -285,19 +327,14 @@ async function runControlPlaneHttpTier(opts: {
   }
 
   const encodedInput = JSON.stringify(defaultPayloadCodec.encode({ pad: ONE_KB_PAD }));
-  const measureStartMs = Date.now() + opts.warmupSec * 1_000;
-  const endMs = measureStartMs + opts.measureSec * 1_000;
-  const commitSamples: number[] = [];
   const launchedIds: string[] = [];
 
   try {
-    // Continuously drive runs proportional to worker concurrency
     const driverCount = Math.min(opts.workers * 2, 32);
     await Promise.all(
       Array.from({ length: driverCount }, async (_, d) => {
         while (Date.now() < endMs) {
           const wfId = `b1h-${opts.workers}-${d}-${randomUUID().slice(0, 8)}`;
-          const t0 = performance.now();
           const res = await opts.apiPool.query<{ run_id: string }>(
             "SELECT run_id FROM chronograph.start_run_v1($1, 'default', 'bench-5step-http', $2, $3, $4, $5::jsonb, NULL)",
             [opts.tenantId, wfId, queueName, `idem-${wfId}`, encodedInput],
@@ -305,9 +342,7 @@ async function runControlPlaneHttpTier(opts: {
           const runId = res.rows[0]!.run_id;
           if (Date.now() >= measureStartMs) {
             launchedIds.push(runId);
-            commitSamples.push(performance.now() - t0);
           }
-          // Wait until this run finishes so queue stays balanced without unbounded backlog
           const waitDeadline = Math.min(endMs + 5_000, Date.now() + 15_000);
           while (Date.now() < waitDeadline) {
             const st = await withTenantTx(opts.apiPool, opts.tenantId, (c) =>
@@ -330,6 +365,7 @@ async function runControlPlaneHttpTier(opts: {
     const workflowsCompleted = Number(compRes.rows[0]?.cnt ?? "0");
     // Each 5-step workflow executes 12 durable transitions (start + 5 turns + 5 activities + complete)
     const transitionsCompleted = workflowsCompleted * 12;
+    schedToStartSamples.sort((a, b) => a - b);
     commitSamples.sort((a, b) => a - b);
 
     return {
@@ -341,9 +377,9 @@ async function runControlPlaneHttpTier(opts: {
       transitionsCompleted,
       transitionsPerSec: Number((transitionsCompleted / opts.measureSec).toFixed(1)),
       workflowsPerSec: Number((workflowsCompleted / opts.measureSec).toFixed(1)),
-      scheduleToStartP50Ms: percentile(commitSamples, 50),
-      scheduleToStartP95Ms: percentile(commitSamples, 95),
-      scheduleToStartP99Ms: percentile(commitSamples, 99),
+      scheduleToStartP50Ms: percentile(schedToStartSamples, 50),
+      scheduleToStartP95Ms: percentile(schedToStartSamples, 95),
+      scheduleToStartP99Ms: percentile(schedToStartSamples, 99),
       commitP95Ms: percentile(commitSamples, 95),
       commitP99Ms: percentile(commitSamples, 99),
     };

@@ -13,7 +13,7 @@ import {
 import type { WebAuthnCredentialRecord } from "@chronograph/db";
 import {
   buildApprovalChallenge,
-  canonicalJsonDigest,
+  canonicalJsonDigestHex,
   type ApprovalDecision,
   type WebAuthnReceipt,
 } from "@chronograph/protocol";
@@ -112,7 +112,7 @@ export class WebAuthnService {
     options: PublicKeyCredentialRequestOptionsJSON;
   }> {
     const nonce = randomBytes(24).toString("base64url");
-    const payloadDigestHex = canonicalJsonDigest(opts.payload).toString("hex");
+    const payloadDigestHex = canonicalJsonDigestHex(opts.payload);
     const expectedChallenge = buildApprovalChallenge({
       nonce,
       approvalId: opts.approvalId,

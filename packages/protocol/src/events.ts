@@ -95,3 +95,46 @@ export type WorkflowEvent =
   | BaseWorkflowEvent<"WORKFLOW_CONTINUED_AS_NEW", { nextRunId: string; nextInput: EncodedPayload }>;
 
 export type WorkflowEventType = WorkflowEvent["eventType"];
+
+export const WORKFLOW_EVENT_TYPES = [
+  "WORKFLOW_STARTED",
+  "WORKFLOW_TURN_STARTED",
+  "WORKFLOW_TURN_COMPLETED",
+  "ACTIVITY_SCHEDULED",
+  "ACTIVITY_COMPLETED",
+  "ACTIVITY_FAILED",
+  "ACTIVITY_CANCEL_REQUESTED",
+  "TIMER_STARTED",
+  "TIMER_FIRED",
+  "TIMER_CANCELED",
+  "SIGNAL_RECEIVED",
+  "SIGNAL_TIMED_OUT",
+  "APPROVAL_REQUESTED",
+  "APPROVAL_RESOLVED",
+  "APPROVAL_EXPIRED",
+  "CLOCK_RECORDED",
+  "UUID_RECORDED",
+  "PATCH_MARKER",
+  "RACE_RESOLVED",
+  "WORKFLOW_UNQUARANTINED",
+  "WORKFLOW_COMPLETED",
+  "WORKFLOW_FAILED",
+  "WORKFLOW_CANCELED",
+  "WORKFLOW_CONTINUED_AS_NEW",
+] as const satisfies readonly WorkflowEventType[];
+
+export const TENANT_ROLES = [
+  "viewer",
+  "operator",
+  "finance_approver",
+  "tenant_admin",
+] as const;
+
+export type TenantRole = (typeof TENANT_ROLES)[number];
+
+export const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function isUuid(value: string): boolean {
+  return UUID_REGEX.test(value);
+}

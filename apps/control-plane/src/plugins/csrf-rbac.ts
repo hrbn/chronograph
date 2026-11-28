@@ -3,13 +3,16 @@ import { jwtVerify, SignJWT } from "jose";
 import type pg from "pg";
 import { z } from "zod";
 import { getUserRoles, withTenantTx } from "@chronograph/db";
+import { isUuid, TENANT_ROLES, type TenantRole } from "@chronograph/protocol";
 import type { ChronographMetrics } from "@chronograph/protocol/telemetry";
 import type { ControlPlaneConfig } from "../config.js";
 
 export const SESSION_COOKIE_NAME = "chronograph_session";
 export const OIDC_PKCE_COOKIE_NAME = "chronograph_oidc_pkce";
 
-const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const ALL_READ_ROLES: readonly TenantRole[] = TENANT_ROLES;
+export const OPERATOR_ROLES: readonly TenantRole[] = ["operator", "tenant_admin"];
+
 const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 
 const SessionPayloadSchema = z.object({
@@ -105,7 +108,7 @@ export type PrincipalGuardResult =
 
 export type PrincipalResolver = (
   req: FastifyRequest,
-  requiredRoles?: string[],
+  requiredRoles?: readonly TenantRole[],
 ) => Promise<PrincipalGuardResult>;
 
 export function createSessionAndRbacResolver(deps: {
@@ -137,7 +140,8 @@ export function createSessionAndRbacResolver(deps: {
       );
 
       if (requiredRoles && requiredRoles.length > 0) {
-        const permitted = roles.some((r) => requiredRoles.includes(r));
+        const allowed: readonly string[] = requiredRoles;
+        const permitted = roles.some((r) => allowed.includes(r));
         if (!permitted) {
           metrics.authFailuresTotal.inc({ status: "403", error_class: "RBAC_FORBIDDEN" });
           return {
@@ -170,7 +174,7 @@ export function createSessionAndRbacResolver(deps: {
     // Dev-mode fallback for Phase 1–2 tests & chaos harness
     const headerTenant = req.headers["x-chronograph-tenant-id"];
     const tenantId =
-      typeof headerTenant === "string" && UUID_REGEX.test(headerTenant)
+      typeof headerTenant === "string" && isUuid(headerTenant)
         ? headerTenant
         : config.CHRONOGRAPH_DEV_TENANT_ID;
     if (!tenantId) {
@@ -183,7 +187,7 @@ export function createSessionAndRbacResolver(deps: {
     return {
       ok: true,
       principal: {
-        userId: UUID_REGEX.test(actorId) ? actorId : "00000000-0000-4000-8000-000000000000",
+        userId: isUuid(actorId) ? actorId : "00000000-0000-4000-8000-000000000000",
         tenantId,
         actorId,
         email: "dev@chronograph.local",
@@ -198,7 +202,7 @@ export async function enforcePrincipal(
   resolver: PrincipalResolver,
   req: FastifyRequest,
   reply: FastifyReply,
-  requiredRoles?: string[],
+  requiredRoles?: readonly TenantRole[],
 ): Promise<AuthenticatedPrincipal | null> {
   const res = await resolver(req, requiredRoles);
   if (!res.ok) {

@@ -3,6 +3,7 @@ import type pg from "pg";
 import { replayWorkflowTurn, type ActivityDescriptor, type WorkflowContext } from "@chronograph/core";
 import { listRunEvents, withTenantTx } from "@chronograph/db";
 import { defaultPayloadCodec } from "@chronograph/protocol";
+import { createClientCredentialsAuthProvider, HttpWorkerTransport } from "@chronograph/worker";
 import { percentile } from "./b1-throughput.js";
 
 export interface B3DepthResult {
@@ -11,6 +12,8 @@ export interface B3DepthResult {
   iterations: number;
   dbFetchP50Ms: number;
   dbFetchP95Ms: number;
+  httpFetchP50Ms?: number;
+  httpFetchP95Ms?: number;
   jsReplayP50Ms: number;
   jsReplayP95Ms: number;
   totalP95Ms: number;
@@ -36,7 +39,6 @@ async function seedSyntheticHistory(
   );
   const runId = startRes.rows[0]!.run_id;
 
-  // Bulk-insert synthetic step history (2 events per step: ACTIVITY_SCHEDULED + ACTIVITY_COMPLETED)
   const encodedVal = JSON.stringify(defaultPayloadCodec.encode(1));
   const chunkSize = 500;
   let seq = 1;
@@ -82,65 +84,104 @@ export async function runB3ReplayScaling(opts: {
   adminPool: pg.Pool;
   apiPool: pg.Pool;
   tenantId: string;
+  controlPlaneUrl?: string;
+  workerClientId?: string;
+  workerClientSecret?: string;
 }): Promise<B3Report> {
   const stepCounts = [10, 100, 1_000, 5_000];
   const depths: B3DepthResult[] = [];
 
-  for (const steps of stepCounts) {
-    console.log(`  [B3] Seeding & measuring replay depth steps=${steps}...`);
-    const { runId, totalEvents } = await seedSyntheticHistory(opts.adminPool, opts.tenantId, steps);
-    const iterations = steps >= 5_000 ? 5 : 15;
-    const dbSamples: number[] = [];
-    const jsSamples: number[] = [];
-    const totalSamples: number[] = [];
-
-    const workflowRun = async (ctx: WorkflowContext) => {
-      let sum = 0;
-      for (let i = 0; i < steps; i++) {
-        sum += await ctx.activity(noopStep, i);
-      }
-      return sum;
-    };
-
-    for (let it = 0; it < iterations; it++) {
-      const t0 = performance.now();
-      const history = await withTenantTx(opts.apiPool, opts.tenantId, (c) => listRunEvents(c, runId));
-      const t1 = performance.now();
-      const result = await replayWorkflowTurn({
-        workflowRun,
-        input: { steps },
-        history,
-        workerBuildId: "bench-v1",
-        maxMicrotaskTicks: 25_000,
-      });
-      const t2 = performance.now();
-      if (result.kind !== "COMPLETE") {
-        throw new Error(`Expected COMPLETE replay at steps=${steps}, got ${result.kind}`);
-      }
-      dbSamples.push(t1 - t0);
-      jsSamples.push(t2 - t1);
-      totalSamples.push(t2 - t0);
-    }
-
-    dbSamples.sort((a, b) => a - b);
-    jsSamples.sort((a, b) => a - b);
-    totalSamples.sort((a, b) => a - b);
-
-    const row: B3DepthResult = {
-      steps,
-      totalEvents,
-      iterations,
-      dbFetchP50Ms: percentile(dbSamples, 50),
-      dbFetchP95Ms: percentile(dbSamples, 95),
-      jsReplayP50Ms: percentile(jsSamples, 50),
-      jsReplayP95Ms: percentile(jsSamples, 95),
-      totalP95Ms: percentile(totalSamples, 95),
-    };
-    depths.push(row);
-    console.log(
-      `    steps=${steps} (${totalEvents} events): db_fetch_p95=${row.dbFetchP95Ms}ms js_replay_p95=${row.jsReplayP95Ms}ms total_p95=${row.totalP95Ms}ms`,
-    );
+  let authProvider: ReturnType<typeof createClientCredentialsAuthProvider> | null = null;
+  let httpTransport: HttpWorkerTransport | null = null;
+  if (opts.controlPlaneUrl && opts.workerClientId && opts.workerClientSecret) {
+    authProvider = createClientCredentialsAuthProvider({
+      baseUrl: opts.controlPlaneUrl,
+      clientId: opts.workerClientId,
+      clientSecret: opts.workerClientSecret,
+      workerBuildId: "bench-b3-v1",
+    });
+    httpTransport = new HttpWorkerTransport({
+      baseUrl: opts.controlPlaneUrl,
+      getHeaders: () => authProvider!.getHeaders(),
+    });
   }
 
-  return { suite: "B3", depths };
+  try {
+    for (const steps of stepCounts) {
+      console.log(`  [B3] Seeding & measuring replay depth steps=${steps}...`);
+      const { runId, totalEvents } = await seedSyntheticHistory(opts.adminPool, opts.tenantId, steps);
+      const iterations = steps >= 5_000 ? 5 : 15;
+      const dbSamples: number[] = [];
+      const httpSamples: number[] = [];
+      const jsSamples: number[] = [];
+      const totalSamples: number[] = [];
+
+      const workflowRun = async (ctx: WorkflowContext) => {
+        let sum = 0;
+        for (let i = 0; i < steps; i++) {
+          sum += await ctx.activity(noopStep, i);
+        }
+        return sum;
+      };
+
+      for (let it = 0; it < iterations; it++) {
+        const t0 = performance.now();
+        const history = await withTenantTx(opts.apiPool, opts.tenantId, (c) => listRunEvents(c, runId));
+        const t1 = performance.now();
+
+        if (httpTransport) {
+          const th0 = performance.now();
+          await httpTransport.getRunEvents(runId);
+          httpSamples.push(performance.now() - th0);
+        }
+
+        const tj0 = performance.now();
+        const result = await replayWorkflowTurn({
+          workflowRun,
+          input: { steps },
+          history,
+          workerBuildId: "bench-v1",
+          maxMicrotaskTicks: 25_000,
+        });
+        const tj1 = performance.now();
+        if (result.kind !== "COMPLETE") {
+          throw new Error(`Expected COMPLETE replay at steps=${steps}, got ${result.kind}`);
+        }
+        dbSamples.push(t1 - t0);
+        jsSamples.push(tj1 - tj0);
+        totalSamples.push((t1 - t0) + (tj1 - tj0));
+      }
+
+      dbSamples.sort((a, b) => a - b);
+      httpSamples.sort((a, b) => a - b);
+      jsSamples.sort((a, b) => a - b);
+      totalSamples.sort((a, b) => a - b);
+
+      const row: B3DepthResult = {
+        steps,
+        totalEvents,
+        iterations,
+        dbFetchP50Ms: percentile(dbSamples, 50),
+        dbFetchP95Ms: percentile(dbSamples, 95),
+        ...(httpSamples.length > 0
+          ? {
+              httpFetchP50Ms: percentile(httpSamples, 50),
+              httpFetchP95Ms: percentile(httpSamples, 95),
+            }
+          : {}),
+        jsReplayP50Ms: percentile(jsSamples, 50),
+        jsReplayP95Ms: percentile(jsSamples, 95),
+        totalP95Ms: percentile(totalSamples, 95),
+      };
+      depths.push(row);
+      console.log(
+        `    steps=${steps} (${totalEvents} events): db_fetch_p95=${row.dbFetchP95Ms}ms${row.httpFetchP95Ms !== undefined ? ` http_fetch_p95=${row.httpFetchP95Ms}ms` : ""} js_replay_p95=${row.jsReplayP95Ms}ms total_p95=${row.totalP95Ms}ms`,
+      );
+    }
+
+    return { suite: "B3", depths };
+  } finally {
+    await httpTransport?.close();
+    authProvider?.stop();
+  }
 }

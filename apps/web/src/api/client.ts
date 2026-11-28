@@ -6,12 +6,16 @@ import {
 } from "@simplewebauthn/browser";
 import type {
   ApprovalDecision,
+  DemoWorkerInfo,
+  DemoWorkersResponse,
   DiffEntry,
   WebAuthnReceipt,
   WorkflowEvent,
   WorkflowRunStatus,
   WorkflowRunSummary,
 } from "@chronograph/protocol";
+
+export type { DemoWorkerInfo, DemoWorkersResponse };
 
 export interface AuthMeResponse {
   authenticated: boolean;
@@ -45,21 +49,6 @@ export interface ApprovalItem {
   webauthnReceipt: WebAuthnReceipt | null;
   expiresAt: string | null;
   createdAt: string;
-}
-
-export interface DemoWorkerItem {
-  taskArn: string;
-  taskId: string;
-  lastStatus: string;
-  startedAt: string | null;
-  containerName: string | null;
-}
-
-export interface DemoWorkersResponse {
-  enabled: boolean;
-  cluster: string;
-  serviceName: string;
-  workers: DemoWorkerItem[];
 }
 
 export interface DiffApiResponse {
@@ -107,7 +96,7 @@ export const api = {
   },
 
   loginWithPassword(email: string, password: string): Promise<AuthMeResponse> {
-    return apiJson<AuthMeResponse>("/v1/auth/login/password", {
+    return apiJson<AuthMeResponse>("/v1/auth/login", {
       method: "POST",
       body: JSON.stringify({ email, password }),
     });
@@ -165,7 +154,9 @@ export const api = {
     parentRunId: string,
     body: {
       forkedFromSeq: number;
+      overrideSeq?: number;
       stepOverride?: unknown;
+      syntheticSignals?: Array<{ signalName: string; payload: unknown }>;
       activityMocks?: Record<string, { output?: unknown; error?: string; invocationIndex?: number }>;
       reason?: string;
     },
@@ -213,24 +204,26 @@ export const api = {
     reason?: string;
     requirePasskey: boolean;
   }): Promise<{ ok: boolean; decision: ApprovalDecision; receipt: WebAuthnReceipt | null }> {
-    const { challengeId, options } = await apiJson<{
-      challengeId: string;
-      payloadDigestHex: string;
-      options: PublicKeyCredentialRequestOptionsJSON;
-    }>(`/v1/approvals/${encodeURIComponent(opts.approvalId)}/challenge`, {
-      method: "POST",
-      body: JSON.stringify({ decision: opts.decision }),
-    });
-
+    let challengeId: string | undefined;
     let assertion: unknown = undefined;
+
     if (opts.requirePasskey) {
-      assertion = await startAuthentication({ optionsJSON: options });
+      const challenge = await apiJson<{
+        challengeId: string;
+        payloadDigestHex: string;
+        options: PublicKeyCredentialRequestOptionsJSON;
+      }>(`/v1/approvals/${encodeURIComponent(opts.approvalId)}/challenge`, {
+        method: "POST",
+        body: JSON.stringify({ decision: opts.decision }),
+      });
+      challengeId = challenge.challengeId;
+      assertion = await startAuthentication({ optionsJSON: challenge.options });
     }
 
     return apiJson(`/v1/approvals/${encodeURIComponent(opts.approvalId)}/decide`, {
       method: "POST",
       body: JSON.stringify({
-        challengeId,
+        ...(challengeId !== undefined ? { challengeId } : {}),
         decision: opts.decision,
         ...(opts.reason ? { reason: opts.reason } : {}),
         ...(assertion !== undefined ? { assertion } : {}),

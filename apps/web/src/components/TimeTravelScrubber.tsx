@@ -1,26 +1,12 @@
 import { useMemo, useState } from "react";
 import type { WorkflowEvent } from "@chronograph/protocol";
+import { decodeEventPayload, safeJsonStringify } from "../lib/decodePayload";
 import { ApprovalReceiptCard } from "./ApprovalReceiptCard";
 
 function extractTraceId(traceparent: string | undefined): string | null {
   if (!traceparent) return null;
   const parts = traceparent.split("-");
   return parts.length >= 2 && parts[1] ? parts[1] : null;
-}
-
-function formatDecodedPayload(event: WorkflowEvent): unknown {
-  const payload = event.payload as Record<string, unknown>;
-  if (payload && typeof payload === "object") {
-    const out: Record<string, unknown> = { ...payload };
-    for (const key of ["input", "output", "payload", "nextInput"]) {
-      const candidate = out[key] as { v?: number; encoding?: string; data?: unknown } | undefined;
-      if (candidate && typeof candidate === "object" && candidate.v === 1 && candidate.encoding === "superjson") {
-        out[key] = candidate.data;
-      }
-    }
-    return out;
-  }
-  return payload;
 }
 
 export function TimeTravelScrubber({
@@ -180,6 +166,27 @@ export function TimeTravelScrubber({
             </span>
           </div>
 
+          {selectedEvent.commandId && (
+            <div className="stack" style={{ gap: 4 }}>
+              <div className="muted" style={{ fontSize: 12 }}>
+                Command &amp; Attempt Lifecycle (<code>{selectedEvent.commandId}</code>)
+              </div>
+              <div className="row" style={{ flexWrap: "wrap", gap: 6 }}>
+                {events
+                  .filter((e) => e.commandId === selectedEvent.commandId)
+                  .map((e) => (
+                    <span key={e.seq} className="badge badge-neutral mono">
+                      #{e.seq} {e.eventType}
+                      {e.eventType === "ACTIVITY_SCHEDULED"
+                        ? ` (maxAttempts=${e.payload.maxAttempts})`
+                        : ""}
+                      {e.workerBuildId ? ` [${e.workerBuildId}]` : ""}
+                    </span>
+                  ))}
+              </div>
+            </div>
+          )}
+
           {selectedEvent.eventType === "APPROVAL_RESOLVED" && (
             <ApprovalReceiptCard
               receipt={selectedEvent.payload.receipt}
@@ -189,7 +196,7 @@ export function TimeTravelScrubber({
           )}
 
           <pre className="code-block">
-            {JSON.stringify(formatDecodedPayload(selectedEvent), null, 2)}
+            {safeJsonStringify(decodeEventPayload(selectedEvent.payload))}
           </pre>
         </div>
       )}

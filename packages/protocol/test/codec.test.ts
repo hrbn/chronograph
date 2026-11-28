@@ -3,6 +3,7 @@ import {
   ActivityFailureError,
   ApprovalExpiredError,
   buildApprovalChallenge,
+  bytesToHex,
   canonicalJsonDigest,
   createPayloadCodec,
   defaultPayloadCodec,
@@ -58,14 +59,14 @@ describe("@chronograph/protocol codec & telemetry", () => {
   it("produces deterministic RFC 8785 canonical digests and decision-bound WebAuthn challenges", () => {
     const d1 = canonicalJsonDigest({ b: 2, a: { y: true, x: "hi" } });
     const d2 = canonicalJsonDigest({ a: { x: "hi", y: true }, b: 2 });
-    expect(d1.equals(d2)).toBe(true);
+    expect(bytesToHex(d1)).toBe(bytesToHex(d2));
 
     const base = {
       nonce: "nonce-123",
       approvalId: "00000000-0000-4000-8000-000000000001",
       runId: "00000000-0000-4000-8000-000000000002",
       scheduledSeq: 5,
-      payloadDigestHex: d1.toString("hex"),
+      payloadDigestHex: bytesToHex(d1),
     };
     const approved = buildApprovalChallenge({ ...base, decision: "APPROVED" });
     const rejected = buildApprovalChallenge({ ...base, decision: "REJECTED" });

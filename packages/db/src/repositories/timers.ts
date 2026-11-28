@@ -1,7 +1,36 @@
 import type pg from "pg";
-import type { TimerKind, TraceContext } from "@chronograph/protocol";
+import type { TaskType, TimerKind, TraceContext } from "@chronograph/protocol";
+import { withSystemTx } from "../client.js";
 import { appendWorkflowEvent } from "./events.js";
-import { computeRetryBackoffMs, enqueueCoalescedWorkflowTurn, type WakeupHint } from "./tasks.js";
+import {
+  archiveDeadLetterTask,
+  computeRetryBackoffMs,
+  enqueueCoalescedWorkflowTurn,
+  type WakeupHint,
+} from "./tasks.js";
+
+export interface FiredTimerInfo {
+  runId: string;
+  kind: TimerKind;
+  traceContext: TraceContext | null;
+}
+
+export interface ReclaimedLeaseInfo {
+  taskId: string;
+  runId: string;
+  queueName: string;
+  taskType: TaskType;
+  previousOwner: string | null;
+  traceContext: TraceContext | null;
+}
+
+export interface DeadLetteredLeaseInfo {
+  taskId: string;
+  runId: string;
+  queueName: string;
+  taskType: TaskType;
+  traceContext: TraceContext | null;
+}
 
 /**
  * Two-phase lock-order-safe timer sweeper:
@@ -12,7 +41,13 @@ import { computeRetryBackoffMs, enqueueCoalescedWorkflowTurn, type WakeupHint } 
 export async function sweepDueTimersBatch(
   pool: pg.Pool,
   batchSize = 100,
-): Promise<{ firedCount: number; candidateCount: number; wakeups: WakeupHint[]; maxLagMs: number }> {
+): Promise<{
+  firedCount: number;
+  candidateCount: number;
+  wakeups: WakeupHint[];
+  firedTimers: FiredTimerInfo[];
+  maxLagMs: number;
+}> {
   const candRes = await pool.query<{ id: string; run_id: string }>(
     `SELECT id, run_id
      FROM chronograph.timers
@@ -24,18 +59,17 @@ export async function sweepDueTimersBatch(
     [batchSize],
   );
   if (candRes.rows.length === 0) {
-    return { firedCount: 0, candidateCount: 0, wakeups: [], maxLagMs: 0 };
+    return { firedCount: 0, candidateCount: 0, wakeups: [], firedTimers: [], maxLagMs: 0 };
   }
 
   const candidateTimerIds = candRes.rows.map((r) => r.id);
   const runIds = [...new Set(candRes.rows.map((r) => r.run_id))].sort();
-  const wakeups: WakeupHint[] = [];
-  let firedCount = 0;
-  let maxLagMs = 0;
 
-  const client = await pool.connect();
-  try {
-    await client.query("BEGIN");
+  return withSystemTx(pool, async (client) => {
+    const wakeups: WakeupHint[] = [];
+    const firedTimers: FiredTimerInfo[] = [];
+    let firedCount = 0;
+    let maxLagMs = 0;
 
     // 1. Lock workflow_runs in ascending ID order with SKIP LOCKED
     const runsRes = await client.query<{
@@ -56,8 +90,7 @@ export async function sweepDueTimersBatch(
     );
     const lockedRunMap = new Map(runsRes.rows.map((r) => [r.id, r]));
     if (lockedRunMap.size === 0) {
-      await client.query("COMMIT");
-      return { firedCount: 0, candidateCount: candRes.rows.length, wakeups: [], maxLagMs: 0 };
+      return { firedCount: 0, candidateCount: candRes.rows.length, wakeups: [], firedTimers: [], maxLagMs: 0 };
     }
 
     const lockedRunIds = [...lockedRunMap.keys()];
@@ -176,21 +209,17 @@ export async function sweepDueTimersBatch(
               queueName: run.queue_name,
               queueMode: run.is_shadow ? "shadow" : "live",
               taskType: "WORKFLOW_TURN",
+              runId: run.id,
             });
           }
         }
       }
+      firedTimers.push({ runId: run.id, kind: timer.kind, traceContext: timer.trace_context });
       firedCount += 1;
     }
 
-    await client.query("COMMIT");
-    return { firedCount, candidateCount: candRes.rows.length, wakeups, maxLagMs };
-  } catch (err) {
-    await client.query("ROLLBACK");
-    throw err;
-  } finally {
-    client.release();
-  }
+    return { firedCount, candidateCount: candRes.rows.length, wakeups, firedTimers, maxLagMs };
+  });
 }
 
 /**
@@ -202,7 +231,13 @@ export async function sweepDueTimersBatch(
 export async function sweepExpiredLeasesBatch(
   pool: pg.Pool,
   batchSize = 100,
-): Promise<{ reclaimedCount: number; deadLetteredCount: number; wakeups: WakeupHint[] }> {
+): Promise<{
+  reclaimedCount: number;
+  deadLetteredCount: number;
+  wakeups: WakeupHint[];
+  reclaimedTasks: ReclaimedLeaseInfo[];
+  deadLetteredTasks: DeadLetteredLeaseInfo[];
+}> {
   const candRes = await pool.query<{ id: string; run_id: string }>(
     `SELECT id, run_id
      FROM chronograph.task_queue
@@ -213,18 +248,24 @@ export async function sweepExpiredLeasesBatch(
     [batchSize],
   );
   if (candRes.rows.length === 0) {
-    return { reclaimedCount: 0, deadLetteredCount: 0, wakeups: [] };
+    return {
+      reclaimedCount: 0,
+      deadLetteredCount: 0,
+      wakeups: [],
+      reclaimedTasks: [],
+      deadLetteredTasks: [],
+    };
   }
 
   const candidateTaskIds = candRes.rows.map((r) => r.id);
   const runIds = [...new Set(candRes.rows.map((r) => r.run_id))].sort();
-  const wakeups: WakeupHint[] = [];
-  let reclaimedCount = 0;
-  let deadLetteredCount = 0;
 
-  const client = await pool.connect();
-  try {
-    await client.query("BEGIN");
+  return withSystemTx(pool, async (client) => {
+    const wakeups: WakeupHint[] = [];
+    const reclaimedTasks: ReclaimedLeaseInfo[] = [];
+    const deadLetteredTasks: DeadLetteredLeaseInfo[] = [];
+    let reclaimedCount = 0;
+    let deadLetteredCount = 0;
 
     // 1. Lock workflow_runs first
     const runsRes = await client.query<{
@@ -244,8 +285,13 @@ export async function sweepExpiredLeasesBatch(
     );
     const lockedRunMap = new Map(runsRes.rows.map((r) => [r.id, r]));
     if (lockedRunMap.size === 0) {
-      await client.query("COMMIT");
-      return { reclaimedCount: 0, deadLetteredCount: 0, wakeups: [] };
+      return {
+        reclaimedCount: 0,
+        deadLetteredCount: 0,
+        wakeups: [],
+        reclaimedTasks: [],
+        deadLetteredTasks: [],
+      };
     }
 
     // 5. Re-lock and re-verify expired task_queue rows
@@ -255,7 +301,7 @@ export async function sweepExpiredLeasesBatch(
       namespace: string;
       queue_name: string;
       queue_mode: "live" | "shadow";
-      task_type: "WORKFLOW_TURN" | "ACTIVITY";
+      task_type: TaskType;
       run_id: string;
       scheduled_seq: number | null;
       command_id: string | null;
@@ -302,106 +348,70 @@ export async function sweepExpiredLeasesBatch(
           ],
         );
         reclaimedCount += 1;
+        reclaimedTasks.push({
+          taskId: task.id,
+          runId: task.run_id,
+          queueName: task.queue_name,
+          taskType: task.task_type,
+          previousOwner: task.lease_owner,
+          traceContext: task.trace_context,
+        });
         wakeups.push({
           tenantId: task.tenant_id,
           queueName: task.queue_name,
           queueMode: task.queue_mode,
           taskType: task.task_type,
+          runId: task.run_id,
         });
       } else {
-        await client.query("DELETE FROM chronograph.task_queue WHERE id = $1", [task.id]);
         const timeoutErr = {
           name: "LeaseExpiredError",
           message: `Task exhausted ${task.max_attempts} attempts after repeated lease expirations`,
           code: "LEASE_EXPIRED_EXHAUSTED",
           retryable: false,
         };
-        await client.query(
-          `INSERT INTO chronograph.dead_letter_tasks (
-             original_task_id, tenant_id, namespace, queue_name, queue_mode, task_type,
-             run_id, scheduled_seq, command_id, activity_name, payload_json,
-             attempt, max_attempts, last_error, failure_reason, trace_context
-           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14::jsonb,'LEASE_EXPIRED_EXHAUSTED',$15::jsonb)`,
-          [
-            task.id,
-            task.tenant_id,
-            task.namespace,
-            task.queue_name,
-            task.queue_mode,
-            task.task_type,
-            run.id,
-            task.scheduled_seq,
-            task.command_id,
-            task.activity_name,
-            JSON.stringify(task.payload_json),
-            task.attempt,
-            task.max_attempts,
-            JSON.stringify(timeoutErr),
-            task.trace_context ? JSON.stringify(task.trace_context) : null,
-          ],
-        );
-        const nextSeq = run.last_seq + 1;
-        run.last_seq = nextSeq;
-        if (task.task_type === "ACTIVITY") {
-          await appendWorkflowEvent(client, {
-            runId: run.id,
-            seq: nextSeq,
-            tenantId: run.tenant_id,
-            eventType: "ACTIVITY_FAILED",
-            commandId: task.command_id,
+        const archived = await archiveDeadLetterTask(client, {
+          task: {
+            id: task.id,
+            tenantId: task.tenant_id,
+            namespace: task.namespace,
+            queueName: task.queue_name,
+            queueMode: task.queue_mode,
+            taskType: task.task_type,
             scheduledSeq: task.scheduled_seq,
-            payload: { activityName: task.activity_name ?? "unknown", error: timeoutErr },
+            commandId: task.command_id,
+            activityName: task.activity_name,
+            payloadJson: task.payload_json,
+            attempt: task.attempt,
+            maxAttempts: task.max_attempts,
             traceContext: task.trace_context,
-          });
-          await client.query("UPDATE chronograph.workflow_runs SET last_seq = $2 WHERE id = $1", [
-            run.id,
-            nextSeq,
-          ]);
-          const { enqueued } = await enqueueCoalescedWorkflowTurn(client, {
+          },
+          run: {
             id: run.id,
             tenantId: run.tenant_id,
             namespace: run.namespace,
             queueName: run.queue_name,
             isShadow: run.is_shadow,
-            traceContext: task.trace_context,
-          });
-          if (enqueued) {
-            wakeups.push({
-              tenantId: run.tenant_id,
-              queueName: run.queue_name,
-              queueMode: run.is_shadow ? "shadow" : "live",
-              taskType: "WORKFLOW_TURN",
-            });
-          }
-        } else {
-          await appendWorkflowEvent(client, {
-            runId: run.id,
-            seq: nextSeq,
-            tenantId: run.tenant_id,
-            eventType: "WORKFLOW_FAILED",
-            payload: { error: timeoutErr },
-            traceContext: task.trace_context,
-          });
-          await client.query(
-            `UPDATE chronograph.workflow_runs
-             SET status = 'FAILED', last_seq = $2, has_pending_events = false,
-                 error_json = $3::jsonb, updated_at = now(), completed_at = now()
-             WHERE id = $1`,
-            [run.id, nextSeq, JSON.stringify(timeoutErr)],
-          );
-        }
+            lastSeq: run.last_seq,
+          },
+          error: timeoutErr,
+          failureReason: "LEASE_EXPIRED_EXHAUSTED",
+        });
+        run.last_seq = archived.nextSeq;
+        wakeups.push(...archived.wakeups);
+        deadLetteredTasks.push({
+          taskId: task.id,
+          runId: task.run_id,
+          queueName: task.queue_name,
+          taskType: task.task_type,
+          traceContext: task.trace_context,
+        });
         deadLetteredCount += 1;
       }
     }
 
-    await client.query("COMMIT");
-    return { reclaimedCount, deadLetteredCount, wakeups };
-  } catch (err) {
-    await client.query("ROLLBACK");
-    throw err;
-  } finally {
-    client.release();
-  }
+    return { reclaimedCount, deadLetteredCount, wakeups, reclaimedTasks, deadLetteredTasks };
+  });
 }
 
 /**
@@ -438,11 +448,9 @@ export async function sweepUnconsumedSignalsBatch(
   );
   if (res.rows.length === 0) return { coalescedCount: 0, wakeups: [] };
 
-  const wakeups: WakeupHint[] = [];
-  let coalescedCount = 0;
-  const client = await pool.connect();
-  try {
-    await client.query("BEGIN");
+  return withSystemTx(pool, async (client) => {
+    const wakeups: WakeupHint[] = [];
+    let coalescedCount = 0;
     for (const row of res.rows) {
       const ins = await client.query<{ id: string }>(
         `INSERT INTO chronograph.task_queue (
@@ -460,15 +468,10 @@ export async function sweepUnconsumedSignalsBatch(
           queueName: row.queue_name,
           queueMode: "live",
           taskType: "WORKFLOW_TURN",
+          runId: row.run_id,
         });
       }
     }
-    await client.query("COMMIT");
     return { coalescedCount, wakeups };
-  } catch (err) {
-    await client.query("ROLLBACK");
-    throw err;
-  } finally {
-    client.release();
-  }
+  });
 }

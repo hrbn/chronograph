@@ -467,4 +467,190 @@ describe("@chronograph/core deterministic replay (fast-check)", () => {
       expect(res.nextInput).toEqual({ round: 2 });
     }
   });
+
+  it("validates ctx.waitForSignal payloads against a StandardSchema and rejects invalid payloads", async () => {
+    const schema = {
+      "~standard": {
+        validate(v: unknown) {
+          if (typeof v === "object" && v !== null && typeof (v as Record<string, unknown>).amount === "number") {
+            return { value: v as { amount: number } };
+          }
+          return { issues: [{ message: "amount must be a number" }] };
+        },
+      },
+    };
+    const wf = async (ctx: WorkflowContext) => {
+      const payload = await ctx.waitForSignal("payment", schema);
+      return payload.amount * 2;
+    };
+
+    const makeHistory = (signalPayload: unknown): WorkflowEvent[] => [
+      {
+        runId: "r-sig",
+        seq: 1,
+        tenantId: "t1",
+        eventType: "WORKFLOW_STARTED",
+        commandId: null,
+        scheduledSeq: null,
+        workerBuildId: "v1",
+        payload: { workflowName: "sig-schema", workflowId: "wf-s", queueName: "default", input: defaultPayloadCodec.encode({}) },
+        traceContext: null,
+        createdAt: "2026-12-22T00:00:00.000Z",
+      },
+      {
+        runId: "r-sig",
+        seq: 2,
+        tenantId: "t1",
+        eventType: "SIGNAL_RECEIVED",
+        commandId: null,
+        scheduledSeq: null,
+        workerBuildId: null,
+        payload: {
+          signalName: "payment",
+          idempotencyKey: "k-sig",
+          payload: defaultPayloadCodec.encode(signalPayload),
+        },
+        traceContext: null,
+        createdAt: "2026-12-22T00:00:01.000Z",
+      },
+    ];
+
+    const ok = await replayWorkflowTurn({
+      workflowRun: wf,
+      input: {},
+      history: makeHistory({ amount: 25 }),
+      workerBuildId: "v1",
+    });
+    expect(ok.kind).toBe("COMPLETE");
+    if (ok.kind === "COMPLETE") expect(ok.output).toBe(50);
+
+    const bad = await replayWorkflowTurn({
+      workflowRun: wf,
+      input: {},
+      history: makeHistory({ amount: "not-a-number" }),
+      workerBuildId: "v1",
+    });
+    expect(bad.kind).toBe("FAIL");
+    if (bad.kind === "FAIL") {
+      expect(bad.error.message).toContain("amount must be a number");
+    }
+  });
+
+  it("picks the ctx.race winner by lowest terminal event.seq even when a signal arrives later in the same batch", async () => {
+    const raceWf = async (ctx: WorkflowContext) => {
+      const res = await ctx.race({
+        timeout: (b) => b.sleep("deadline", 1_000).then(() => "timed-out"),
+        approval: (b) => b.waitForSignal<string>("go"),
+      });
+      return res;
+    };
+
+    // Turn 1 recorded TIMER_STARTED at seq=3, then TIMER_FIRED at seq=5 BEFORE SIGNAL_RECEIVED at seq=6
+    const history: WorkflowEvent[] = [
+      {
+        runId: "r-race",
+        seq: 1,
+        tenantId: "t1",
+        eventType: "WORKFLOW_STARTED",
+        commandId: null,
+        scheduledSeq: null,
+        workerBuildId: "v1",
+        payload: { workflowName: "race", workflowId: "wf-r", queueName: "default", input: defaultPayloadCodec.encode({}) },
+        traceContext: null,
+        createdAt: "2026-12-22T00:00:00.000Z",
+      },
+      {
+        runId: "r-race",
+        seq: 2,
+        tenantId: "t1",
+        eventType: "WORKFLOW_TURN_STARTED",
+        commandId: null,
+        scheduledSeq: null,
+        workerBuildId: "v1",
+        payload: { turnTaskId: "1", workerId: "w1" },
+        traceContext: null,
+        createdAt: "2026-12-22T00:00:00.000Z",
+      },
+      {
+        runId: "r-race",
+        seq: 3,
+        tenantId: "t1",
+        eventType: "TIMER_STARTED",
+        commandId: "root/race:0/branch:timeout/sleep:0:deadline",
+        scheduledSeq: null,
+        workerBuildId: "v1",
+        payload: { timerKey: "deadline", kind: "SLEEP", fireAt: "2026-12-22T00:00:01.000Z" },
+        traceContext: null,
+        createdAt: "2026-12-22T00:00:00.000Z",
+      },
+      {
+        runId: "r-race",
+        seq: 4,
+        tenantId: "t1",
+        eventType: "WORKFLOW_TURN_COMPLETED",
+        commandId: null,
+        scheduledSeq: null,
+        workerBuildId: "v1",
+        payload: { commandCount: 1 },
+        traceContext: null,
+        createdAt: "2026-12-22T00:00:00.000Z",
+      },
+      {
+        runId: "r-race",
+        seq: 5,
+        tenantId: "t1",
+        eventType: "TIMER_FIRED",
+        commandId: "root/race:0/branch:timeout/sleep:0:deadline",
+        scheduledSeq: 3,
+        workerBuildId: null,
+        payload: { timerKey: "deadline", kind: "SLEEP", firedAt: "2026-12-22T00:00:01.000Z" },
+        traceContext: null,
+        createdAt: "2026-12-22T00:00:01.000Z",
+      },
+      {
+        runId: "r-race",
+        seq: 6,
+        tenantId: "t1",
+        eventType: "SIGNAL_RECEIVED",
+        commandId: null,
+        scheduledSeq: null,
+        workerBuildId: null,
+        payload: { signalName: "go", idempotencyKey: "k-go", payload: defaultPayloadCodec.encode("approved") },
+        traceContext: null,
+        createdAt: "2026-12-22T00:00:02.000Z",
+      },
+    ];
+
+    const res = await replayWorkflowTurn({
+      workflowRun: raceWf,
+      input: {},
+      history,
+      workerBuildId: "v1",
+    });
+    expect(res.kind).toBe("COMPLETE");
+    if (res.kind === "COMPLETE") {
+      expect(res.output).toEqual({ winner: "timeout", value: "timed-out" });
+      expect(res.hasRaceResolution).toBe(true);
+    }
+  });
+
+  it("fails the run when an infinite async loop exceeds the microtask tick guard", async () => {
+    const infiniteWf = async (ctx: WorkflowContext) => {
+      for (;;) {
+        await ctx.now();
+      }
+    };
+
+    const res = await replayWorkflowTurn({
+      workflowRun: infiniteWf,
+      input: {},
+      history: [],
+      workerBuildId: "v1",
+      maxMicrotaskTicks: 200,
+    });
+    expect(res.kind).toBe("FAIL");
+    if (res.kind === "FAIL") {
+      expect(res.error.message).toContain("microtask tick guard");
+    }
+  });
 });

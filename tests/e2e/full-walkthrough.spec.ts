@@ -95,25 +95,61 @@ test.describe("Chronograph Full-Stack Floci Walkthrough (OIDC, Passkey, Fork-fro
     const origRun = (await origCheck.json()) as { status: string };
     expect(origRun.status).toBe("FAILED");
 
-    // 10. Trigger ECS Kill Worker from the UI panel and confirm replacement worker stays healthy
+    // 10. Trigger ECS Kill Worker from the UI panel and confirm surviving/replacement worker takes over a fresh run
     await page.getByRole("link", { name: "Runs & Chaos" }).click();
     const killBtn = page.getByRole("button", { name: "Kill Worker" }).first();
     await expect(killBtn).toBeVisible({ timeout: 20_000 });
     await killBtn.click();
     await expect(page.getByText(/Sent ECS.*StopTask/i)).toBeVisible();
+    await expect(page.getByText(/Replacement worker|surviving worker/i)).toBeVisible({
+      timeout: 20_000,
+    });
+
+    // Launch a fresh low-value payout after killing a worker and verify surviving/replacement worker completes it
+    const postKillRes = await page.request.post("/v1/runs", {
+      headers: {
+        origin: "http://localhost:8080",
+        "sec-fetch-site": "same-origin",
+      },
+      data: {
+        workflowName: "vendor-payout",
+        queueName: "payments",
+        input: {
+          invoiceId: `inv-postkill-${Date.now()}`,
+          vendorId: "vendor-acme",
+          amountCents: 25_000,
+          iban: "DE89370400440532013000",
+        },
+      },
+    });
+    expect(postKillRes.status()).toBe(201);
+    const { runId: postKillRunId } = (await postKillRes.json()) as { runId: string };
+    await page.goto(`/runs/${postKillRunId}`);
+    await expect(page.getByText("WORKFLOW_COMPLETED")).toBeVisible({ timeout: 25_000 });
 
     // 11. Query Jaeger HTTP API to verify linked OTel traces exported from Control Plane & Workers
     let services: string[] = [];
-    const jaegerDeadline = Date.now() + 20_000;
+    let traceCount = 0;
+    const jaegerDeadline = Date.now() + 25_000;
     while (Date.now() < jaegerDeadline) {
       const resp = await page.request.get(`${JAEGER_URL}/api/services`);
       if (resp.ok()) {
         const body = (await resp.json()) as { data?: string[] };
         services = body.data ?? [];
-        if (services.includes("chronograph-control-plane")) break;
+      }
+      if (services.includes("chronograph-control-plane")) {
+        const tracesResp = await page.request.get(
+          `${JAEGER_URL}/api/traces?service=chronograph-control-plane&limit=10`,
+        );
+        if (tracesResp.ok()) {
+          const tb = (await tracesResp.json()) as { data?: unknown[] };
+          traceCount = tb.data?.length ?? 0;
+          if (traceCount > 0) break;
+        }
       }
       await new Promise((r) => setTimeout(r, 1_000));
     }
     expect(services).toContain("chronograph-control-plane");
+    expect(traceCount).toBeGreaterThan(0);
   });
 });

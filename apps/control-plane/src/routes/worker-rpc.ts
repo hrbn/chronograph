@@ -1,6 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import type pg from "pg";
 import {
+  assertRunInWorkerScope,
   claimTaskBatch,
   completeActivityTask,
   completeWorkflowTurn,
@@ -9,20 +10,31 @@ import {
   listRunEvents,
   releaseTask,
   withTenantTx,
+  type WorkerScope,
 } from "@chronograph/db";
 import {
   ClaimTasksRequestSchema,
   CompleteTaskRequestSchema,
   FailTaskRequestSchema,
   HeartbeatTaskRequestSchema,
+  isUuid,
   ReleaseTaskRequestSchema,
 } from "@chronograph/protocol";
 import type { ChronographMetrics } from "@chronograph/protocol/telemetry";
 import type { WorkerAuthVerifier, WorkerPrincipal } from "../plugins/worker-auth.js";
-import { createWakeupBus, type WakeupBus } from "../services/wakeup.js";
+import type { WakeupBus } from "../services/wakeup.js";
 
 export type { WakeupBus };
-export const createInMemoryWakeupBus = () => createWakeupBus();
+
+const SOFT_HISTORY_WARNING_EVENTS = 1_000;
+
+function toWorkerScope(principal: WorkerPrincipal): WorkerScope {
+  return {
+    namespace: principal.namespace,
+    allowedQueues: principal.queues,
+    queueMode: principal.queueMode,
+  };
+}
 
 export function registerWorkerRpcRoutes(
   app: FastifyInstance,
@@ -76,15 +88,33 @@ export function registerWorkerRpcRoutes(
         }),
       );
 
-    // Zero PostgreSQL connections held while waiting in long-poll
+    // Zero PostgreSQL connections held while waiting in long-poll; wakeupBus caps to 1s only when Redis is degraded
     let tasks = await tryClaim();
     if (tasks.length === 0 && body.waitMs > 0) {
-      const wakeKey = `${principal.tenantId}:${body.queueName}:${principal.queueMode}:${body.taskType}`;
+      const wakeKey = {
+        tenantId: principal.tenantId,
+        queueName: body.queueName,
+        queueMode: principal.queueMode,
+        taskType: body.taskType,
+      };
       const deadline = Date.now() + body.waitMs;
       while (tasks.length === 0 && Date.now() < deadline) {
-        const remaining = Math.min(1_000, deadline - Date.now());
+        const remaining = deadline - Date.now();
         await deps.wakeupBus.waitFor(wakeKey, remaining);
         tasks = await tryClaim();
+      }
+    }
+
+    for (const task of tasks) {
+      if (task.scheduledAt && task.serverNow) {
+        const lagSeconds = Math.max(
+          0,
+          (new Date(task.serverNow).getTime() - new Date(task.scheduledAt).getTime()) / 1000,
+        );
+        deps.metrics.scheduleToStartSeconds.observe(
+          { queue_name: task.queueName, task_type: task.taskType },
+          lagSeconds,
+        );
       }
     }
 
@@ -96,13 +126,41 @@ export function registerWorkerRpcRoutes(
     async (req, reply) => {
       const principal = await requireWorker(req, reply);
       if (!principal) return;
+      if (!isUuid(req.params.id)) {
+        return reply.code(400).send({ error: "Invalid run ID format" });
+      }
       const afterSeq = req.query.after_seq ? Number(req.query.after_seq) : 0;
+      const scope = toWorkerScope(principal);
       const t0 = performance.now();
-      const events = await withTenantTx(deps.apiPool, principal.tenantId, (c) =>
-        listRunEvents(c, req.params.id, Number.isFinite(afterSeq) ? afterSeq : 0),
-      );
+      const result = await withTenantTx(deps.apiPool, principal.tenantId, async (c) => {
+        const check = await assertRunInWorkerScope(c, req.params.id, scope);
+        if (!check.ok) return check;
+        const events = await listRunEvents(c, req.params.id, Number.isFinite(afterSeq) ? afterSeq : 0);
+        return { ok: true as const, workflowName: check.workflowName, events };
+      });
+      if (!result.ok) {
+        if (result.reason === "FORBIDDEN") {
+          deps.metrics.authFailuresTotal.inc({ status: "403", error_class: "worker_scope_mismatch" });
+          return reply.code(403).send({ error: "Worker token is not authorized to read events for this run" });
+        }
+        return reply.code(404).send({ error: "Run not found" });
+      }
       deps.metrics.replayDurationSeconds.observe({ phase: "db_fetch" }, (performance.now() - t0) / 1000);
-      return { runId: req.params.id, events };
+      deps.metrics.historyEventsCount.observe(
+        { workflow_name: result.workflowName },
+        result.events.length,
+      );
+      if (result.events.length >= SOFT_HISTORY_WARNING_EVENTS) {
+        req.log.warn(
+          {
+            runId: req.params.id,
+            workflowName: result.workflowName,
+            eventCount: result.events.length,
+          },
+          "Workflow history depth exceeded 1,000 events; consider ctx.continueAsNew()",
+        );
+      }
+      return { runId: req.params.id, events: result.events };
     },
   );
 
@@ -118,6 +176,7 @@ export function registerWorkerRpcRoutes(
         taskId: req.params.id,
         fenceToken: parsed.data.fenceToken,
         leaseDurationMs: parsed.data.leaseDurationMs,
+        scope: toWorkerScope(principal),
       }),
     );
     if (!res.ok) {
@@ -136,29 +195,54 @@ export function registerWorkerRpcRoutes(
     }
 
     const body = parsed.data;
+    const scope = toWorkerScope(principal);
     if (body.taskType === "ACTIVITY") {
       const res = await withTenantTx(deps.apiPool, principal.tenantId, (c) =>
-        completeActivityTask(c, req.params.id, body),
+        completeActivityTask(c, req.params.id, body, scope),
       );
       if (!res.ok) {
+        if (res.conflict === "FORBIDDEN") {
+          deps.metrics.authFailuresTotal.inc({ status: "403", error_class: "worker_scope_mismatch" });
+          return reply.code(403).send({ error: "Worker token is not authorized for this task's queue or mode" });
+        }
         deps.metrics.fenceRejectionsTotal.inc({ task_type: "ACTIVITY" });
         return reply.code(409).send({ error: res.conflict ?? "Conflict" });
       }
+      deps.metrics.transitionsTotal.inc({
+        workflow_name: res.workflowName ?? "unknown",
+        status: "ACTIVITY_COMPLETED",
+      });
       deps.wakeupBus.publish(res.wakeups);
-      if (res.runId) deps.wakeupBus.publishRunEvent(res.runId, res.lastSeq ?? 0);
+      if (res.runId) {
+        deps.wakeupBus.publishRunEvent(res.runId, res.lastSeq ?? 0);
+        deps.wakeupBus.publishTenantRunUpdate(principal.tenantId, res.runId);
+      }
       return { ok: true };
     }
 
     const res = await withTenantTx(deps.apiPool, principal.tenantId, (c) =>
-      completeWorkflowTurn(c, req.params.id, body),
+      completeWorkflowTurn(c, req.params.id, body, scope),
     );
     deps.wakeupBus.publish(res.wakeups);
-    if (res.runId) deps.wakeupBus.publishRunEvent(res.runId, res.lastSeq ?? 0);
+    if (res.runId) {
+      deps.wakeupBus.publishRunEvent(res.runId, res.lastSeq ?? 0);
+      deps.wakeupBus.publishTenantRunUpdate(principal.tenantId, res.runId);
+    }
     if (!res.ok) {
+      if (res.conflict === "FORBIDDEN") {
+        deps.metrics.authFailuresTotal.inc({ status: "403", error_class: "worker_scope_mismatch" });
+        return reply.code(403).send({ error: "Worker token is not authorized for this task's queue or mode" });
+      }
       if (res.conflict === "FENCE_MISMATCH") {
         deps.metrics.fenceRejectionsTotal.inc({ task_type: "WORKFLOW_TURN" });
       }
       return reply.code(409).send({ error: res.conflict ?? "Conflict" });
+    }
+
+    const wfName = res.workflowName ?? "unknown";
+    deps.metrics.transitionsTotal.inc({ workflow_name: wfName, status: body.outcome });
+    if (body.outcome === "QUARANTINE") {
+      deps.metrics.nondeterminismQuarantinesTotal.inc({ workflow_name: wfName });
     }
     return { ok: true, ...(res.nextRunId !== undefined ? { nextRunId: res.nextRunId } : {}) };
   });
@@ -171,12 +255,27 @@ export function registerWorkerRpcRoutes(
       return reply.code(400).send({ error: "Invalid fail payload" });
     }
     const res = await withTenantTx(deps.apiPool, principal.tenantId, (c) =>
-      failTask(c, req.params.id, parsed.data),
+      failTask(c, req.params.id, parsed.data, toWorkerScope(principal)),
     );
     if (!res.ok) {
+      if (res.conflict === "FORBIDDEN") {
+        deps.metrics.authFailuresTotal.inc({ status: "403", error_class: "worker_scope_mismatch" });
+        return reply.code(403).send({ error: "Worker token is not authorized for this task's queue or mode" });
+      }
       return reply.code(409).send({ error: "Lease lost or stale fence_token" });
     }
+    if (res.deadLettered) {
+      deps.metrics.deadLetterTasksTotal.inc({
+        queue_name: res.queueName ?? "default",
+        task_type: res.taskType ?? "ACTIVITY",
+        error_class: parsed.data.error.code || "TASK_FAILED",
+      });
+    }
     deps.wakeupBus.publish(res.wakeups);
+    if (res.runId) {
+      deps.wakeupBus.publishRunEvent(res.runId, res.lastSeq ?? 0);
+      deps.wakeupBus.publishTenantRunUpdate(principal.tenantId, res.runId);
+    }
     return { ok: true, deadLettered: res.deadLettered };
   });
 
@@ -188,7 +287,11 @@ export function registerWorkerRpcRoutes(
       return reply.code(400).send({ error: "Invalid release payload" });
     }
     const res = await withTenantTx(deps.apiPool, principal.tenantId, (c) =>
-      releaseTask(c, { taskId: req.params.id, fenceToken: parsed.data.fenceToken }),
+      releaseTask(c, {
+        taskId: req.params.id,
+        fenceToken: parsed.data.fenceToken,
+        scope: toWorkerScope(principal),
+      }),
     );
     if (!res.released) {
       return reply.code(409).send({ error: "Lease lost or stale fence_token" });

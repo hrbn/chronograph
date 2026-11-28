@@ -9,6 +9,7 @@ import {
   type QueueMode,
   type SerializedErrorEnvelope,
 } from "@chronograph/protocol";
+import { injectTraceContext } from "@chronograph/protocol/telemetry";
 import {
   validateStandardSchema,
   type ActivityContext,
@@ -141,6 +142,7 @@ export async function executeActivityTask(opts: ExecuteActivityOptions): Promise
           fenceToken: task.fenceToken,
           workerBuildId: opts.workerBuildId,
           output: codec.encode(mock.output ?? null),
+          traceContext: injectTraceContext(),
         });
         return;
       }
@@ -179,6 +181,7 @@ export async function executeActivityTask(opts: ExecuteActivityOptions): Promise
       fenceToken: task.fenceToken,
       workerBuildId: opts.workerBuildId,
       output: codec.encode(validatedOutput),
+      traceContext: injectTraceContext(),
     });
   } catch (err) {
     if (controller.signal.aborted && !opts.externalAbortSignal?.aborted) {
