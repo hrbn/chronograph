@@ -11,7 +11,7 @@ import {
   type WorkflowEvent,
 } from "@chronograph/protocol";
 import { appendWorkflowEvent, listRunEvents } from "./events.js";
-import { enqueueCoalescedWorkflowTurn, type WakeupHint } from "./tasks.js";
+import { enqueueCoalescedWorkflowTurn, type WakeupHint } from "./run-lifecycle.js";
 
 export const MAX_FORK_DEPTH = 16;
 export { findOpenCommandsAtPrefix };

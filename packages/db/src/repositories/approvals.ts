@@ -7,7 +7,7 @@ import {
   toQueueMode,
   toTurnRunRef,
   type WakeupHint,
-} from "./tasks.js";
+} from "./run-lifecycle.js";
 
 export interface ApprovalRequestRecord {
   id: string;

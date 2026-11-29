@@ -14,7 +14,7 @@ import {
   enqueueCoalescedWorkflowTurn,
   toQueueMode,
   toTurnRunRef,
-} from "./tasks.js";
+} from "./run-lifecycle.js";
 
 export type PgQueryable = Pick<pg.Pool, "query"> | Pick<pg.PoolClient, "query">;
 
