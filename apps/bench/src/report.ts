@@ -167,6 +167,11 @@ export function renderBenchmarksMarkdown(bundle: BenchmarkBundle): string {
       `| Duplicate \`ACTIVITY_COMPLETED\` Events | **${bundle.b5.duplicateActivityCompletions}** | 0 |`,
     );
     lines.push(`| Dead-Lettered Tasks | **${bundle.b5.deadLetterTasks}** | 0 |`);
+    if (bundle.b5.maxRecoverySeconds !== undefined && bundle.b5.recoveryTargetSeconds !== undefined) {
+      lines.push(
+        `| Max Lease Failover Recovery Time | **${bundle.b5.maxRecoverySeconds} s** | < ${bundle.b5.recoveryTargetSeconds} s (lease TTL + 2s) |`,
+      );
+    }
     lines.push(`| Total Batch Elapsed Time | ${bundle.b5.totalElapsedSeconds} s | Lease TTL ${bundle.b5.leaseTtlSeconds}s |`);
     lines.push("");
   }

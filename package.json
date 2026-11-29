@@ -11,6 +11,8 @@
     "typecheck": "turbo run typecheck",
     "lint": "eslint .",
     "test": "vitest run --project unit",
+    "test:coverage:core": "vitest run --project unit --coverage --coverage.include='packages/core/src/**' --coverage.thresholds.branches=85",
+    "test:coverage:db": "vitest run --project integration --coverage --coverage.include='packages/db/src/**' --coverage.thresholds.branches=85",
     "test:integration": "vitest run --project integration",
     "test:chaos": "vitest run --project chaos",
     "test:e2e": "playwright test --config tests/e2e/playwright.config.ts"
@@ -21,6 +23,7 @@
     "@chronograph/db": "workspace:*",
     "@chronograph/eslint-plugin": "workspace:*",
     "@chronograph/protocol": "workspace:*",
+    "@chronograph/sdk": "workspace:*",
     "@chronograph/worker": "workspace:*",
     "@eslint/js": "^9.22.0",
     "@playwright/test": "^1.51.0",
@@ -37,6 +40,7 @@
     "turbo": "^2.4.4",
     "typescript": "^5.8.2",
     "typescript-eslint": "^8.26.1",
-    "vitest": "^3.0.8"
+    "vitest": "^3.0.8",
+    "zod": "^4.0.0"
   }
 }

@@ -1,12 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
   ActivityFailureError,
+  ActivityTimeoutError,
   ApprovalExpiredError,
   buildApprovalChallenge,
   bytesToHex,
   canonicalJsonDigest,
   createPayloadCodec,
   defaultPayloadCodec,
+  ForkValidationError,
   MAX_PAYLOAD_UTF8_BYTES,
   NonDeterminismError,
   NonRetryableError,
@@ -30,6 +32,9 @@ describe("@chronograph/protocol codec & telemetry", () => {
         new SignalTimeoutError("bank-webhook"),
         new UnmockedShadowActivityError("disburse-funds"),
         new NonDeterminismError({ seq: 4, commandId: "root/act:1:x", expected: "a", actual: "b" }),
+        new ActivityTimeoutError("disburse-funds", 5_000),
+        new PayloadTooLargeError(300_000, 262_144),
+        new ForkValidationError("bad fork point", { seq: 3 }),
       ],
     };
 
@@ -48,6 +53,9 @@ describe("@chronograph/protocol codec & telemetry", () => {
     expect(decoded.errors[3]).toBeInstanceOf(SignalTimeoutError);
     expect(decoded.errors[4]).toBeInstanceOf(UnmockedShadowActivityError);
     expect(decoded.errors[5]).toBeInstanceOf(NonDeterminismError);
+    expect(decoded.errors[6]).toBeInstanceOf(ActivityTimeoutError);
+    expect(decoded.errors[7]).toBeInstanceOf(PayloadTooLargeError);
+    expect(decoded.errors[8]).toBeInstanceOf(ForkValidationError);
   });
 
   it("enforces the 256 KiB UTF-8 payload guardrail", () => {

@@ -650,7 +650,7 @@ describe("@chronograph/core deterministic replay (fast-check)", () => {
     });
     expect(res.kind).toBe("FAIL");
     if (res.kind === "FAIL") {
-      expect(res.error.message).toContain("microtask tick guard");
+      expect(res.error.message).toContain("command budget guard");
     }
   });
 
@@ -852,5 +852,354 @@ describe("@chronograph/core deterministic replay (fast-check)", () => {
       expect(res.output).toBe("got:hello");
       expect(res.commands.filter((c) => c.type === "START_TIMER")).toHaveLength(0);
     }
+  });
+
+  it("preserves recorded activity failure attempt count on replay", async () => {
+    let observedAttempt = -1;
+    const wf = async (ctx: WorkflowContext) => {
+      try {
+        await ctx.activity<number, number>(doubleAct, 2);
+        return "unexpected";
+      } catch (err) {
+        if (err && typeof err === "object" && "attempt" in err) {
+          observedAttempt = Number((err as { attempt: number }).attempt);
+        }
+        return `caught:${observedAttempt}`;
+      }
+    };
+
+    const history: WorkflowEvent[] = [
+      {
+        runId: "r-attempt",
+        seq: 1,
+        tenantId: "t1",
+        eventType: "WORKFLOW_STARTED",
+        commandId: null,
+        scheduledSeq: null,
+        workerBuildId: "v1",
+        payload: { workflowName: "attempt-wf", workflowId: "wf-att", queueName: "default", input: defaultPayloadCodec.encode({}) },
+        traceContext: null,
+        createdAt: "2026-12-22T00:00:00.000Z",
+      },
+      {
+        runId: "r-attempt",
+        seq: 2,
+        tenantId: "t1",
+        eventType: "ACTIVITY_SCHEDULED",
+        commandId: "root/act:0:double",
+        scheduledSeq: null,
+        workerBuildId: "v1",
+        payload: { activityName: "double", queueName: "default", input: defaultPayloadCodec.encode(2), maxAttempts: 3 },
+        traceContext: null,
+        createdAt: "2026-12-22T00:00:00.000Z",
+      },
+      {
+        runId: "r-attempt",
+        seq: 3,
+        tenantId: "t1",
+        eventType: "WORKFLOW_TURN_COMPLETED",
+        commandId: null,
+        scheduledSeq: null,
+        workerBuildId: "v1",
+        payload: { commandCount: 1 },
+        traceContext: null,
+        createdAt: "2026-12-22T00:00:00.000Z",
+      },
+      {
+        runId: "r-attempt",
+        seq: 4,
+        tenantId: "t1",
+        eventType: "ACTIVITY_FAILED",
+        commandId: "root/act:0:double",
+        scheduledSeq: 2,
+        workerBuildId: "v1",
+        payload: {
+          activityName: "double",
+          attempt: 3,
+          error: { name: "Error", message: "exhausted", code: "ACTIVITY_ERROR", retryable: false },
+        },
+        traceContext: null,
+        createdAt: "2026-12-22T00:00:01.000Z",
+      },
+    ];
+
+    const res = await replayWorkflowTurn({
+      workflowRun: wf,
+      input: {},
+      history,
+      workerBuildId: "v1",
+    });
+    expect(res.kind).toBe("COMPLETE");
+    expect(observedAttempt).toBe(3);
+  });
+
+  it("property: randomized crash points across patched, waitForSignal, race, and continueAsNew histories replay identically", async () => {
+    const complexWf = async (
+      ctx: WorkflowContext,
+      inp: { n: number; useContinue: boolean; raceFastWins: boolean },
+    ) => {
+      const v2 = await ctx.patched("p-complex-v2");
+      const base = v2 ? await ctx.activity<number, number>(doubleAct, inp.n) : inp.n;
+      const sig = await ctx.waitForSignal<number>("boost", { timeout: "60s" });
+      const raced = await ctx.race({
+        fast: (c) => c.activity<{ a: number; b: number }, number>(addAct, { a: base, b: sig }),
+        slow: (c) => c.sleep("slow-timer", "5m").then(() => -1),
+      });
+      if (inp.useContinue) {
+        return ctx.continueAsNew({ next: raced.value, winner: raced.winner });
+      }
+      return { value: raced.value, winner: raced.winner };
+    };
+
+    await fc.assert(
+      fc.asyncProperty(
+        fc.integer({ min: 1, max: 50 }),
+        fc.integer({ min: 1, max: 20 }),
+        fc.boolean(),
+        fc.boolean(),
+        async (n, sigVal, useContinue, raceFastWins) => {
+          const input = { n, useContinue, raceFastWins };
+          const history: WorkflowEvent[] = [
+            {
+              runId: "r-prop-complex",
+              seq: 1,
+              tenantId: "t1",
+              eventType: "WORKFLOW_STARTED",
+              commandId: null,
+              scheduledSeq: null,
+              workerBuildId: "v1",
+              payload: {
+                workflowName: "complex",
+                workflowId: "wf-c",
+                queueName: "default",
+                input: defaultPayloadCodec.encode(input),
+              },
+              traceContext: null,
+              createdAt: "2026-12-22T00:00:00.000Z",
+            },
+          ];
+
+          let seq = 1;
+          let finalKind = "";
+          let finalPayload: unknown;
+          let signalDelivered = false;
+
+          for (let turn = 0; turn < 12; turn++) {
+            const res = await replayWorkflowTurn({
+              workflowRun: (ctx, i) => complexWf(ctx, i as typeof input),
+              input,
+              history,
+              workerBuildId: "v1",
+              nowFn: () => new Date("2026-12-22T00:00:00.000Z"),
+            });
+            expect(res.kind).not.toBe("QUARANTINE");
+            expect(res.kind).not.toBe("FAIL");
+
+            const newlyScheduled: Array<{ seq: number; cmd: (typeof res)["commands"][number] }> = [];
+            for (const cmd of res.commands) {
+              seq += 1;
+              newlyScheduled.push({ seq, cmd });
+              if (cmd.type === "RECORD_PATCH") {
+                history.push({
+                  runId: "r-prop-complex",
+                  seq,
+                  tenantId: "t1",
+                  eventType: "PATCH_MARKER",
+                  commandId: cmd.commandId,
+                  scheduledSeq: null,
+                  workerBuildId: "v1",
+                  payload: { patchId: cmd.patchId, branchPath: cmd.branchPath },
+                  traceContext: null,
+                  createdAt: "2026-12-22T00:00:00.000Z",
+                });
+              } else if (cmd.type === "SCHEDULE_ACTIVITY") {
+                history.push({
+                  runId: "r-prop-complex",
+                  seq,
+                  tenantId: "t1",
+                  eventType: "ACTIVITY_SCHEDULED",
+                  commandId: cmd.commandId,
+                  scheduledSeq: null,
+                  workerBuildId: "v1",
+                  payload: {
+                    activityName: cmd.activityName,
+                    queueName: "default",
+                    input: cmd.input,
+                    maxAttempts: cmd.maxAttempts,
+                  },
+                  traceContext: null,
+                  createdAt: "2026-12-22T00:00:00.000Z",
+                });
+              } else if (cmd.type === "START_TIMER") {
+                history.push({
+                  runId: "r-prop-complex",
+                  seq,
+                  tenantId: "t1",
+                  eventType: "TIMER_STARTED",
+                  commandId: cmd.commandId,
+                  scheduledSeq: null,
+                  workerBuildId: "v1",
+                  payload: { timerKey: cmd.timerKey, kind: cmd.kind, fireAt: cmd.fireAt },
+                  traceContext: null,
+                  createdAt: "2026-12-22T00:00:00.000Z",
+                });
+              } else if (cmd.type === "RESOLVE_RACE") {
+                history.push({
+                  runId: "r-prop-complex",
+                  seq,
+                  tenantId: "t1",
+                  eventType: "RACE_RESOLVED",
+                  commandId: cmd.commandId,
+                  scheduledSeq: null,
+                  workerBuildId: "v1",
+                  payload: { raceId: cmd.raceId, winnerBranchKey: cmd.winnerBranchKey },
+                  traceContext: null,
+                  createdAt: "2026-12-22T00:00:00.000Z",
+                });
+              }
+            }
+
+            seq += 1;
+            history.push({
+              runId: "r-prop-complex",
+              seq,
+              tenantId: "t1",
+              eventType: "WORKFLOW_TURN_COMPLETED",
+              commandId: null,
+              scheduledSeq: null,
+              workerBuildId: "v1",
+              payload: { commandCount: res.commands.length },
+              traceContext: null,
+              createdAt: "2026-12-22T00:00:00.000Z",
+            });
+
+            if (res.kind === "COMPLETE") {
+              finalKind = "COMPLETE";
+              finalPayload = res.output;
+              break;
+            }
+            if (res.kind === "CONTINUE_AS_NEW") {
+              finalKind = "CONTINUE_AS_NEW";
+              finalPayload = res.nextInput;
+              break;
+            }
+
+            // Deliver next external event(s) for scheduled primitives
+            const sigTimer = newlyScheduled.find(
+              (x) => x.cmd.type === "START_TIMER" && x.cmd.kind === "SIGNAL_TIMEOUT",
+            );
+            if (sigTimer && !signalDelivered) {
+              signalDelivered = true;
+              seq += 1;
+              history.push({
+                runId: "r-prop-complex",
+                seq,
+                tenantId: "t1",
+                eventType: "SIGNAL_RECEIVED",
+                commandId: null,
+                scheduledSeq: null,
+                workerBuildId: null,
+                payload: {
+                  signalName: "boost",
+                  idempotencyKey: `idem-boost-${n}-${sigVal}`,
+                  payload: defaultPayloadCodec.encode(sigVal),
+                },
+                traceContext: null,
+                createdAt: "2026-12-22T00:00:00.000Z",
+              });
+              continue;
+            }
+
+            const raceAct = newlyScheduled.find(
+              (x) => x.cmd.type === "SCHEDULE_ACTIVITY" && x.cmd.activityName === "add",
+            );
+            const raceTimer = newlyScheduled.find(
+              (x) => x.cmd.type === "START_TIMER" && x.cmd.kind === "SLEEP",
+            );
+            if (raceAct && raceTimer) {
+              if (raceFastWins && raceAct.cmd.type === "SCHEDULE_ACTIVITY") {
+                const decoded = defaultPayloadCodec.decode<{ a: number; b: number }>(raceAct.cmd.input);
+                seq += 1;
+                history.push({
+                  runId: "r-prop-complex",
+                  seq,
+                  tenantId: "t1",
+                  eventType: "ACTIVITY_COMPLETED",
+                  commandId: raceAct.cmd.commandId,
+                  scheduledSeq: raceAct.seq,
+                  workerBuildId: "v1",
+                  payload: {
+                    activityName: "add",
+                    output: defaultPayloadCodec.encode(decoded.a + decoded.b),
+                  },
+                  traceContext: null,
+                  createdAt: "2026-12-22T00:00:00.000Z",
+                });
+              } else if (raceTimer.cmd.type === "START_TIMER") {
+                seq += 1;
+                history.push({
+                  runId: "r-prop-complex",
+                  seq,
+                  tenantId: "t1",
+                  eventType: "TIMER_FIRED",
+                  commandId: raceTimer.cmd.commandId,
+                  scheduledSeq: raceTimer.seq,
+                  workerBuildId: null,
+                  payload: {
+                    timerKey: raceTimer.cmd.timerKey,
+                    kind: "SLEEP",
+                    firedAt: "2026-12-22T00:05:00.000Z",
+                  },
+                  traceContext: null,
+                  createdAt: "2026-12-22T00:05:00.000Z",
+                });
+              }
+              continue;
+            }
+
+            for (const item of newlyScheduled) {
+              if (item.cmd.type === "SCHEDULE_ACTIVITY" && item.cmd.activityName === "double") {
+                const v = defaultPayloadCodec.decode<number>(item.cmd.input);
+                seq += 1;
+                history.push({
+                  runId: "r-prop-complex",
+                  seq,
+                  tenantId: "t1",
+                  eventType: "ACTIVITY_COMPLETED",
+                  commandId: item.cmd.commandId,
+                  scheduledSeq: item.seq,
+                  workerBuildId: "v1",
+                  payload: { activityName: "double", output: defaultPayloadCodec.encode(v * 2) },
+                  traceContext: null,
+                  createdAt: "2026-12-22T00:00:00.000Z",
+                });
+              }
+            }
+          }
+
+          const expectedWinner = raceFastWins ? "fast" : "slow";
+          const expectedVal = raceFastWins ? n * 2 + sigVal : -1;
+          expect(finalKind).toBe(useContinue ? "CONTINUE_AS_NEW" : "COMPLETE");
+          expect(finalPayload).toEqual(
+            useContinue
+              ? { next: expectedVal, winner: expectedWinner }
+              : { value: expectedVal, winner: expectedWinner },
+          );
+
+          // Now verify cold replay from full history reproduces the exact terminal outcome cleanly
+          const cold = await replayWorkflowTurn({
+            workflowRun: (ctx, i) => complexWf(ctx, i as typeof input),
+            input,
+            history,
+            workerBuildId: "v1",
+            nowFn: () => new Date("2026-12-22T00:00:00.000Z"),
+          });
+          expect(cold.kind).toBe(finalKind);
+          if (cold.kind === "COMPLETE") expect(cold.output).toEqual(finalPayload);
+          if (cold.kind === "CONTINUE_AS_NEW") expect(cold.nextInput).toEqual(finalPayload);
+        },
+      ),
+      { numRuns: 20 },
+    );
   });
 });

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type pg from "pg";
 import { replayWorkflowTurn, type ActivityDescriptor, type WorkflowContext } from "@chronograph/core";
-import { listRunEvents, withTenantTx } from "@chronograph/db";
+import { listRunEvents, startWorkflowRun, withTenantTx } from "@chronograph/db";
 import { defaultPayloadCodec } from "@chronograph/protocol";
 import { createClientCredentialsAuthProvider, HttpWorkerTransport } from "@chronograph/worker";
 import { percentile } from "./b1-throughput.js";
@@ -33,11 +33,16 @@ async function seedSyntheticHistory(
 ): Promise<{ runId: string; totalEvents: number }> {
   const wfId = `bench-b3-${steps}-${randomUUID().slice(0, 8)}`;
   const startInput = defaultPayloadCodec.encode({ steps });
-  const startRes = await adminPool.query<{ run_id: string }>(
-    "SELECT run_id FROM chronograph.start_run_v1($1, 'default', 'bench-replay', $2, 'bench-b3', $3, $4::jsonb, NULL)",
-    [tenantId, wfId, `idem-${wfId}`, JSON.stringify(startInput)],
-  );
-  const runId = startRes.rows[0]!.run_id;
+  const startRes = await startWorkflowRun(adminPool, {
+    tenantId,
+    namespace: "default",
+    workflowName: "bench-replay",
+    workflowId: wfId,
+    queueName: "bench-b3",
+    idempotencyKey: `idem-${wfId}`,
+    input: startInput,
+  });
+  const runId = startRes.runId!;
 
   const encodedVal = JSON.stringify(defaultPayloadCodec.encode(1));
   const chunkSize = 500;

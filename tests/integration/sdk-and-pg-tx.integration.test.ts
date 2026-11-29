@@ -3,8 +3,8 @@ import { PostgreSqlContainer, type StartedPostgreSqlContainer } from "@testconta
 import pg from "pg";
 import { z } from "zod";
 import { createPgPool, runMigrations } from "@chronograph/db";
-import { defineWorkflow } from "../src/index.js";
-import { fromPg, signalWorkflowInTx, startWorkflowInTx } from "../src/pg-tx.js";
+import { defineWorkflow } from "@chronograph/sdk";
+import { fromPg, signalWorkflowInTx, startWorkflowInTx } from "@chronograph/sdk/pg-tx";
 
 describe("@chronograph/sdk/pg-tx atomic transactional triggering", () => {
   let container: StartedPostgreSqlContainer;

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { ECSClient, ListTasksCommand, StopTaskCommand } from "@aws-sdk/client-ecs";
 import type pg from "pg";
+import { startWorkflowRun } from "@chronograph/db";
 import { defaultPayloadCodec } from "@chronograph/protocol";
 
 export interface B5Report {
@@ -13,6 +14,9 @@ export interface B5Report {
   deadLetterTasks: number;
   totalElapsedSeconds: number;
   leaseTtlSeconds: number;
+  maxRecoverySeconds: number;
+  recoveryTargetSeconds: number;
+  withinRecoverySlo: boolean;
 }
 
 export async function runB5ChaosFailover(opts: {
@@ -52,16 +56,23 @@ export async function runB5ChaosFailover(opts: {
         iban: "DE89370400440532013000",
         simulateDelayMs: 400,
       });
-      const res = await opts.adminPool.query<{ run_id: string }>(
-        "SELECT run_id FROM chronograph.start_run_v1($1, 'default', 'vendor-payout', $2, 'payments', $3, $4::jsonb, NULL)",
-        [opts.tenantId, wfId, `idem-${wfId}`, JSON.stringify(input)],
-      );
-      return res.rows[0]!.run_id;
+      const res = await startWorkflowRun(opts.adminPool, {
+        tenantId: opts.tenantId,
+        namespace: "default",
+        workflowName: "vendor-payout",
+        workflowId: wfId,
+        queueName: "payments",
+        idempotencyKey: `idem-${wfId}`,
+        input,
+      });
+      return res.runId!;
     }),
   );
 
   let killsInjected = 0;
   let lastKillAt = Date.now() - killIntervalSec * 1_000 + 1_500;
+  let pendingKillRecovery: { killedAtMs: number; killedOwner: string; affectedRunIds: string[] } | null = null;
+  const recoveryTimesSec: number[] = [];
   const deadline = Date.now() + 120_000;
 
   while (Date.now() < deadline) {
@@ -71,6 +82,21 @@ export async function runB5ChaosFailover(opts: {
       [runIds],
     );
     const completed = Number(counts.rows.find((r) => r.status === "COMPLETED")?.cnt ?? "0");
+
+    if (pendingKillRecovery) {
+      const stillStuck = await opts.adminPool.query<{ cnt: string }>(
+        `SELECT count(*)::text AS cnt FROM chronograph.task_queue
+         WHERE run_id = ANY($1::uuid[])
+           AND status = 'LEASED'
+           AND lease_owner = $2`,
+        [pendingKillRecovery.affectedRunIds, pendingKillRecovery.killedOwner],
+      );
+      if (Number(stillStuck.rows[0]?.cnt ?? "0") === 0) {
+        recoveryTimesSec.push((Date.now() - pendingKillRecovery.killedAtMs) / 1_000);
+        pendingKillRecovery = null;
+      }
+    }
+
     if (completed === workflowCount) break;
 
     if (Date.now() - lastKillAt >= killIntervalSec * 1_000) {
@@ -80,11 +106,23 @@ export async function runB5ChaosFailover(opts: {
         );
         const target = listed.taskArns?.[0];
         if (target) {
+          const leasedByTarget = await opts.adminPool.query<{ run_id: string }>(
+            `SELECT DISTINCT run_id FROM chronograph.task_queue
+             WHERE run_id = ANY($1::uuid[]) AND status = 'LEASED' AND lease_owner = $2`,
+            [runIds, target],
+          );
           await ecs.send(
             new StopTaskCommand({ cluster, task: target, reason: "B5 Chaos Failover Benchmark" }),
           );
           killsInjected += 1;
           lastKillAt = Date.now();
+          if (leasedByTarget.rows.length > 0) {
+            pendingKillRecovery = {
+              killedAtMs: lastKillAt,
+              killedOwner: target,
+              affectedRunIds: leasedByTarget.rows.map((r) => r.run_id),
+            };
+          }
           console.log(`    [B5] Killed ECS worker task #${killsInjected} (${target.split("/").pop()}) | completed=${completed}/${workflowCount}`);
         }
       } catch {
@@ -122,6 +160,11 @@ export async function runB5ChaosFailover(opts: {
     [runIds],
   );
 
+  const leaseTtlSeconds = Number(process.env.CHRONOGRAPH_LEASE_DURATION_MS ?? "5000") / 1_000;
+  const recoveryTargetSeconds = leaseTtlSeconds + 2;
+  const maxRecoverySeconds =
+    recoveryTimesSec.length > 0 ? Number(Math.max(...recoveryTimesSec).toFixed(2)) : 0;
+
   const report: B5Report = {
     suite: "B5",
     workflowsLaunched: workflowCount,
@@ -131,10 +174,13 @@ export async function runB5ChaosFailover(opts: {
     duplicateActivityCompletions: Number(dupActRes.rows[0]?.cnt ?? "0"),
     deadLetterTasks: Number(dlqRes.rows[0]?.cnt ?? "0"),
     totalElapsedSeconds: Number(elapsedSec.toFixed(2)),
-    leaseTtlSeconds: 5,
+    leaseTtlSeconds,
+    maxRecoverySeconds,
+    recoveryTargetSeconds,
+    withinRecoverySlo: maxRecoverySeconds <= recoveryTargetSeconds,
   };
   console.log(
-    `  [B5] Completed ${report.workflowsCompleted}/${report.workflowsLaunched} in ${report.totalElapsedSeconds}s across ${report.killsInjected} ECS kills (dups=${report.duplicateEventSequences}, dlq=${report.deadLetterTasks})`,
+    `  [B5] Completed ${report.workflowsCompleted}/${report.workflowsLaunched} in ${report.totalElapsedSeconds}s across ${report.killsInjected} ECS kills (maxRecovery=${report.maxRecoverySeconds}s <= ${report.recoveryTargetSeconds}s, dups=${report.duplicateEventSequences}, dlq=${report.deadLetterTasks})`,
   );
   return report;
 }

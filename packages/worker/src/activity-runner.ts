@@ -1,8 +1,8 @@
 import {
   ActivityTimeoutError,
-  ChronographError,
   defaultPayloadCodec,
   NonRetryableError,
+  toSerializedErrorEnvelope,
   UnmockedShadowActivityError,
   type ActivityMockSpec,
   type ClaimedTask,
@@ -41,30 +41,7 @@ export function normalizeActivityError(err: unknown): {
   envelope: SerializedErrorEnvelope;
   retryable: boolean;
 } {
-  if (err instanceof ChronographError) {
-    return { envelope: err.toEnvelope(), retryable: err.retryable };
-  }
-  if (err instanceof Error) {
-    return {
-      envelope: {
-        name: err.name,
-        message: err.message,
-        code: "ACTIVITY_ERROR",
-        retryable: true,
-        ...(err.stack !== undefined ? { stack: err.stack } : {}),
-      },
-      retryable: true,
-    };
-  }
-  return {
-    envelope: {
-      name: "Error",
-      message: String(err),
-      code: "ACTIVITY_ERROR",
-      retryable: true,
-    },
-    retryable: true,
-  };
+  return toSerializedErrorEnvelope(err, "ACTIVITY_ERROR", true);
 }
 
 export interface ExecuteActivityOptions {
@@ -129,8 +106,9 @@ export async function executeActivityTask(opts: ExecuteActivityOptions): Promise
   }, Math.max(500, Math.floor(opts.leaseDurationMs * 0.55)));
   hbInterval.unref?.();
 
-  // Independent activity execution deadline (prevents hanging activities from renewing leases forever)
-  const executionTimeoutMs = task.timeoutMs ?? activity.timeoutMs ?? 30_000;
+  // Optional activity execution deadline: only enforced when explicitly configured on the call or
+  // activity definition so long-running heartbeating activities stay alive indefinitely by default.
+  const executionTimeoutMs = task.timeoutMs ?? activity.timeoutMs;
   let execDeadlineTimer: ReturnType<typeof setTimeout> | null = null;
 
   try {
@@ -171,21 +149,25 @@ export async function executeActivityTask(opts: ExecuteActivityOptions): Promise
       heartbeat: (progress?: unknown) => sendHeartbeat(progress, progress !== undefined),
     };
 
-    const timeoutPromise = new Promise<never>((_resolve, reject) => {
-      execDeadlineTimer = setTimeout(() => {
-        executionTimedOut = true;
-        const timeoutErr = new ActivityTimeoutError(activity.name, executionTimeoutMs);
-        controller.abort(timeoutErr);
-        reject(timeoutErr);
-      }, executionTimeoutMs);
-      execDeadlineTimer.unref?.();
-    });
-
     const runPromise = Promise.resolve().then(() => activity.run(actCtx, validatedInput as never));
     // Prevent unhandled rejection if the activity rejects after the deadline timer already fired
     runPromise.catch(() => {});
 
-    const rawOutput = await Promise.race([runPromise, timeoutPromise]);
+    const rawOutput =
+      executionTimeoutMs !== undefined
+        ? await Promise.race([
+            runPromise,
+            new Promise<never>((_resolve, reject) => {
+              execDeadlineTimer = setTimeout(() => {
+                executionTimedOut = true;
+                const timeoutErr = new ActivityTimeoutError(activity.name, executionTimeoutMs);
+                controller.abort(timeoutErr);
+                reject(timeoutErr);
+              }, executionTimeoutMs);
+              execDeadlineTimer.unref?.();
+            }),
+          ])
+        : await runPromise;
     const validatedOutput = activity.output
       ? await validateStandardSchema(activity.output, rawOutput, `activity-output:${activity.name}`)
       : rawOutput;

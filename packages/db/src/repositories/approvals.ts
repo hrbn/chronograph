@@ -1,7 +1,13 @@
 import type pg from "pg";
-import type { ApprovalDecision, TraceContext, WebAuthnReceipt } from "@chronograph/protocol";
+import type { ApprovalDecision, TraceContext, WebAuthnReceipt, WorkflowRunStatus } from "@chronograph/protocol";
 import { appendWorkflowEvent } from "./events.js";
-import { enqueueCoalescedWorkflowTurn, type WakeupHint } from "./tasks.js";
+import {
+  enqueueCoalescedWorkflowTurn,
+  isRunnableStatus,
+  toQueueMode,
+  toTurnRunRef,
+  type WakeupHint,
+} from "./tasks.js";
 
 export interface ApprovalRequestRecord {
   id: string;
@@ -204,16 +210,19 @@ export async function resolveApprovalDecision(
     namespace: string;
     queue_name: string;
     is_shadow: boolean;
+    status: WorkflowRunStatus;
     last_seq: number;
   }>(
-    `SELECT id, tenant_id, namespace, queue_name, is_shadow, last_seq
+    `SELECT id, tenant_id, namespace, queue_name, is_shadow, status, last_seq
      FROM chronograph.workflow_runs
      WHERE id = $1
      FOR UPDATE`,
     [runId],
   );
   const run = runRes.rows[0];
-  if (!run) return { ok: false, conflict: "NOT_PENDING", wakeups: [] };
+  if (!run || !isRunnableStatus(run.status)) {
+    return { ok: false, conflict: "NOT_PENDING", wakeups: [] };
+  }
 
   // 2. Lock & transition approval_requests inside a SAVEPOINT so any credential sign_count
   // conflict rolls back the approval status atomically rather than committing partial state.
@@ -271,7 +280,23 @@ export async function resolveApprovalDecision(
     [run.id, approval.scheduled_seq],
   );
 
-  // 6. Append APPROVAL_RESOLVED + coalesce WORKFLOW_TURN
+  // 5. Enqueue coalesced WORKFLOW_TURN BEFORE appending #6 workflow_events
+  const wakeups: WakeupHint[] = [];
+  const { enqueued } = await enqueueCoalescedWorkflowTurn(
+    client,
+    toTurnRunRef(run, opts.traceContext ?? null),
+  );
+  if (enqueued) {
+    wakeups.push({
+      tenantId: run.tenant_id,
+      queueName: run.queue_name,
+      queueMode: toQueueMode(run.is_shadow),
+      taskType: "WORKFLOW_TURN",
+      runId: run.id,
+    });
+  }
+
+  // 6. Append APPROVAL_RESOLVED + advance last_seq
   const nextSeq = run.last_seq + 1;
   await appendWorkflowEvent(client, {
     runId: run.id,
@@ -295,25 +320,6 @@ export async function resolveApprovalDecision(
     run.id,
     nextSeq,
   ]);
-
-  const wakeups: WakeupHint[] = [];
-  const { enqueued } = await enqueueCoalescedWorkflowTurn(client, {
-    id: run.id,
-    tenantId: run.tenant_id,
-    namespace: run.namespace,
-    queueName: run.queue_name,
-    isShadow: run.is_shadow,
-    traceContext: opts.traceContext ?? null,
-  });
-  if (enqueued) {
-    wakeups.push({
-      tenantId: run.tenant_id,
-      queueName: run.queue_name,
-      queueMode: run.is_shadow ? "shadow" : "live",
-      taskType: "WORKFLOW_TURN",
-      runId: run.id,
-    });
-  }
 
   return { ok: true, wakeups };
 }

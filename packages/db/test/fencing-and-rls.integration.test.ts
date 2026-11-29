@@ -1,19 +1,36 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { PostgreSqlContainer, type StartedPostgreSqlContainer } from "@testcontainers/postgresql";
 import pg from "pg";
-import { defaultPayloadCodec } from "@chronograph/protocol";
+import { defaultPayloadCodec, ForkValidationError } from "@chronograph/protocol";
 import {
+  assertRunInWorkerScope,
+  cancelWorkflowRun,
   claimTaskBatch,
   completeActivityTask,
   completeWorkflowTurn,
+  countActiveLeasesByWorker,
+  createKyselyDb,
   createPgPool,
   createShadowFork,
   failTask,
+  findActiveLiveRunByWorkflowId,
+  heartbeatTask,
+  listApprovals,
   listRunEvents,
   listWorkflowRuns,
+  lookupOidcUser,
+  lookupTenantWebhook,
+  lookupWorkerClient,
+  releaseTask,
+  resolveApprovalDecision,
   runMigrations,
+  signalWorkflowRun,
+  startWorkflowRun,
   sweepDueTimersBatch,
   sweepExpiredLeasesBatch,
+  sweepUnconsumedSignalsBatch,
+  unquarantineWorkflowRun,
+  withSystemTx,
   withTenantTx,
 } from "../src/index.js";
 
@@ -494,5 +511,611 @@ describe("@chronograph/db fencing, immutability, RLS, and forks (PostgreSQL 17)"
     expect(stepAs[0]!.activityInvocationIndex).toBe(0);
     expect(stepAs[1]!.activityInvocationIndex).toBe(1);
     expect(stepB.activityInvocationIndex).toBe(0);
+  });
+
+  it("enforces chronograph_migrator ownership, retires late activity completions cleanly, cancels open timers on terminal completion, enforces true fork depth 16, and sweeps pending signals safely", async () => {
+    // 1. Verify tables are owned by chronograph_migrator and SECURITY DEFINER functions by chronograph_system
+    const tableOwners = await adminPool.query<{ tablename: string; tableowner: string }>(
+      "SELECT tablename, tableowner FROM pg_tables WHERE schemaname = 'chronograph'",
+    );
+    expect(tableOwners.rows.length).toBeGreaterThanOrEqual(10);
+    for (const row of tableOwners.rows) {
+      expect(row.tableowner).toBe("chronograph_migrator");
+    }
+    const fnOwners = await adminPool.query<{ proname: string; owner: string }>(
+      `SELECT p.proname, pg_get_userbyid(p.proowner) AS owner
+       FROM pg_proc p
+       JOIN pg_namespace n ON n.oid = p.pronamespace
+       WHERE n.nspname = 'chronograph' AND p.prosecdef = true`,
+    );
+    expect(fnOwners.rows.length).toBeGreaterThanOrEqual(5);
+    for (const row of fnOwners.rows) {
+      expect(row.owner).toBe("chronograph_system");
+    }
+
+    // 2. Terminal COMPLETE cancels open timers & pending approvals; sweepDueTimersBatch never fires on terminal runs;
+    //    and completeActivityTask on a terminal run deletes the ACTIVITY task row and returns RUN_NOT_RUNNABLE.
+    const input = defaultPayloadCodec.encode({ n: 1 });
+    const started = await adminPool.query<{ run_id: string }>(
+      "SELECT run_id FROM chronograph.start_run_v1($1, 'default', 'w-term', 'wf-term-clean', 'q-term', 'idem-term-1', $2::jsonb, NULL)",
+      [tenantA, JSON.stringify(input)],
+    );
+    const runId = started.rows[0]!.run_id;
+
+    const [turn1] = await withTenantTx(apiPool, tenantA, (c) =>
+      claimTaskBatch(c, {
+        tenantId: tenantA,
+        namespace: "default",
+        queueName: "q-term",
+        queueMode: "live",
+        taskType: "WORKFLOW_TURN",
+        limit: 1,
+        leaseDurationMs: 10_000,
+        workerId: "w-t1",
+      }),
+    );
+
+    const pastIso = new Date(Date.now() - 1_000).toISOString();
+    await withTenantTx(apiPool, tenantA, (c) =>
+      completeWorkflowTurn(c, turn1!.id, {
+        taskType: "WORKFLOW_TURN",
+        fenceToken: turn1!.fenceToken,
+        expectedLastSeq: turn1!.lastSeq,
+        workerBuildId: "v1",
+        outcome: "SUSPEND",
+        hasRaceResolution: false,
+        commands: [
+          {
+            type: "SCHEDULE_ACTIVITY",
+            commandId: "root/act:0:slow",
+            activityName: "slow",
+            input,
+            maxAttempts: 2,
+          },
+          {
+            type: "START_TIMER",
+            commandId: "root/sleep:0:t1",
+            timerKey: "t1",
+            kind: "SLEEP",
+            fireAt: pastIso,
+          },
+          {
+            type: "REQUEST_APPROVAL",
+            commandId: "root/appr:0:a1",
+            approvalKey: "a1",
+            requiredRole: "finance_approver",
+            requirePasskey: false,
+            payload: { amount: 100 },
+            expiresAt: pastIso,
+          },
+        ],
+      }),
+    );
+
+    // Claim the activity (so it is LEASED while the run completes via another branch)
+    const [leasedAct] = await withTenantTx(apiPool, tenantA, (c) =>
+      claimTaskBatch(c, {
+        tenantId: tenantA,
+        namespace: "default",
+        queueName: "q-term",
+        queueMode: "live",
+        taskType: "ACTIVITY",
+        limit: 1,
+        leaseDurationMs: 10_000,
+        workerId: "w-act-slow",
+      }),
+    );
+    expect(leasedAct!.timeoutMs).toBeUndefined();
+
+    // Enqueue a turn and COMPLETE the run while timer, approval, and leasedAct are open
+    await adminPool.query(
+      `INSERT INTO chronograph.task_queue (tenant_id, namespace, queue_name, queue_mode, task_type, run_id, payload_json, status)
+       VALUES ($1, 'default', 'q-term', 'live', 'WORKFLOW_TURN', $2, '{}'::jsonb, 'PENDING')`,
+      [tenantA, runId],
+    );
+    const [turn2] = await withTenantTx(apiPool, tenantA, (c) =>
+      claimTaskBatch(c, {
+        tenantId: tenantA,
+        namespace: "default",
+        queueName: "q-term",
+        queueMode: "live",
+        taskType: "WORKFLOW_TURN",
+        limit: 1,
+        leaseDurationMs: 10_000,
+        workerId: "w-t2",
+      }),
+    );
+    const compTurn = await withTenantTx(apiPool, tenantA, (c) =>
+      completeWorkflowTurn(c, turn2!.id, {
+        taskType: "WORKFLOW_TURN",
+        fenceToken: turn2!.fenceToken,
+        expectedLastSeq: turn2!.lastSeq,
+        workerBuildId: "v1",
+        outcome: "COMPLETE",
+        output: defaultPayloadCodec.encode({ done: true }),
+        hasRaceResolution: false,
+        commands: [],
+      }),
+    );
+    expect(compTurn.ok).toBe(true);
+
+    // Open timers must already be canceled and open approvals expired
+    const openTimers = await adminPool.query(
+      "SELECT id FROM chronograph.timers WHERE run_id = $1 AND fired_at IS NULL AND canceled_at IS NULL",
+      [runId],
+    );
+    expect(openTimers.rows).toHaveLength(0);
+    const openApprovals = await adminPool.query(
+      "SELECT id FROM chronograph.approval_requests WHERE run_id = $1 AND status = 'PENDING'",
+      [runId],
+    );
+    expect(openApprovals.rows).toHaveLength(0);
+
+    // Even if a stray unfired timer existed on a COMPLETED run, sweepDueTimersBatch cancels it without appending events
+    await adminPool.query(
+      `INSERT INTO chronograph.timers (tenant_id, run_id, scheduled_seq, command_id, kind, fire_at)
+       VALUES ($1, $2, 999, 'root/sleep:99:stray', 'SLEEP', now() - interval '1 second')`,
+      [tenantA, runId],
+    );
+    const seqBeforeSweep = (
+      await adminPool.query<{ last_seq: number }>("SELECT last_seq FROM chronograph.workflow_runs WHERE id = $1", [runId])
+    ).rows[0]!.last_seq;
+    await sweepDueTimersBatch(systemPool, 50);
+    const seqAfterSweep = (
+      await adminPool.query<{ last_seq: number }>("SELECT last_seq FROM chronograph.workflow_runs WHERE id = $1", [runId])
+    ).rows[0]!.last_seq;
+    expect(seqAfterSweep).toBe(seqBeforeSweep);
+
+    // Late completeActivityTask on COMPLETED run must delete the ACTIVITY row and return RUN_NOT_RUNNABLE
+    const lateComplete = await withTenantTx(apiPool, tenantA, (c) =>
+      completeActivityTask(c, leasedAct!.id, {
+        taskType: "ACTIVITY",
+        fenceToken: leasedAct!.fenceToken,
+        workerBuildId: "v1",
+        output: defaultPayloadCodec.encode({ late: true }),
+      }),
+    );
+    expect(lateComplete.ok).toBe(false);
+    expect(lateComplete.conflict).toBe("RUN_NOT_RUNNABLE");
+    const remainingAct = await adminPool.query(
+      "SELECT id FROM chronograph.task_queue WHERE id = $1",
+      [leasedAct!.id],
+    );
+    expect(remainingAct.rows).toHaveLength(0);
+
+    // 3. True fork depth limit of 16: 16 chained forks succeed, 17th fails with ForkValidationError
+    let curParent = runId;
+    for (let d = 1; d <= 16; d++) {
+      const f = await withTenantTx(apiPool, tenantA, (c) =>
+        createShadowFork(c, {
+          parentRunId: curParent,
+          forkedFromSeq: 1,
+          actorId: "depth-tester",
+          activityMocks: {},
+        }),
+      );
+      curParent = f.runId;
+    }
+    await expect(
+      withTenantTx(apiPool, tenantA, (c) =>
+        createShadowFork(c, {
+          parentRunId: curParent,
+          forkedFromSeq: 1,
+          actorId: "depth-tester",
+          activityMocks: {},
+        }),
+      ),
+    ).rejects.toThrow(/Maximum fork depth \(16\) exceeded/);
+  });
+
+  it("covers Kysely DB helper, scope guards, turn command variants, fork validation branches, and empty sweeps", async () => {
+    // Kysely typed DB helper query
+    const kysely = createKyselyDb(adminPool);
+    const tenantRows = await kysely
+      .selectFrom("chronograph.tenants")
+      .select(["id", "slug"])
+      .where("id", "=", tenantA)
+      .execute();
+    expect(tenantRows[0]?.slug).toBe("tenant-a");
+
+    // Re-running runMigrations is an idempotent no-op
+    expect(await runMigrations(adminPool)).toEqual([]);
+
+    // OIDC lookup (miss + hit)
+    expect(await lookupOidcUser(apiPool, "nonexistent-sub")).toBeNull();
+    await adminPool.query(
+      "INSERT INTO chronograph.users (tenant_id, oidc_sub, email) VALUES ($1, 'oidc-sub-cov', 'cov@demo.local') ON CONFLICT DO NOTHING",
+      [tenantA],
+    );
+    const foundUser = await lookupOidcUser(apiPool, "oidc-sub-cov");
+    expect(foundUser?.email).toBe("cov@demo.local");
+
+    // Start run via centralized wrapper + exercise listWorkflowRuns filters, scope checks, heartbeat/release
+    const input = defaultPayloadCodec.encode({ k: 1 });
+    const s1 = await startWorkflowRun(apiPool, {
+      tenantId: tenantA,
+      namespace: "ns-cov",
+      workflowName: "wf-cov",
+      workflowId: "wf-cov-1",
+      queueName: "q-cov",
+      idempotencyKey: "idem-cov-1",
+      input,
+    });
+    const runId = s1.runId!;
+
+    const listed = await withTenantTx(apiPool, tenantA, (c) =>
+      listWorkflowRuns(c, { namespace: "ns-cov", status: "RUNNING", workflowName: "wf-cov", limit: 10 }),
+    );
+    expect(listed.some((r) => r.id === runId)).toBe(true);
+
+    const missingScope = await withTenantTx(apiPool, tenantA, (c) =>
+      assertRunInWorkerScope(c, "00000000-0000-4000-8000-000000000099", {
+        namespace: "ns-cov",
+        allowedQueues: ["q-cov"],
+        queueMode: "live",
+      }),
+    );
+    expect(missingScope).toEqual({ ok: false, reason: "NOT_FOUND" });
+
+    const forbiddenScope = await withTenantTx(apiPool, tenantA, (c) =>
+      assertRunInWorkerScope(c, runId, {
+        namespace: "ns-cov",
+        allowedQueues: ["other-q"],
+        queueMode: "live",
+      }),
+    );
+    expect(forbiddenScope).toEqual({ ok: false, reason: "FORBIDDEN" });
+
+    const okScope = await withTenantTx(apiPool, tenantA, (c) =>
+      assertRunInWorkerScope(c, runId, {
+        namespace: "ns-cov",
+        allowedQueues: ["q-cov"],
+        queueMode: "live",
+      }),
+    );
+    expect(okScope.ok).toBe(true);
+
+    const [t1] = await withTenantTx(apiPool, tenantA, (c) =>
+      claimTaskBatch(c, {
+        tenantId: tenantA,
+        namespace: "ns-cov",
+        queueName: "q-cov",
+        queueMode: "live",
+        taskType: "WORKFLOW_TURN",
+        limit: 1,
+        leaseDurationMs: 10_000,
+        workerId: "w-cov",
+      }),
+    );
+    expect(t1).toBeDefined();
+
+    // countActiveLeasesByWorker, heartbeatTask (ok + stale), releaseTask (stale + ok)
+    const leases = await withTenantTx(apiPool, tenantA, (c) => countActiveLeasesByWorker(c));
+    expect(leases.get("w-cov")).toBeGreaterThanOrEqual(1);
+
+    const hbBad = await withTenantTx(apiPool, tenantA, (c) =>
+      heartbeatTask(c, { taskId: t1!.id, fenceToken: "999", leaseDurationMs: 10_000 }),
+    );
+    expect(hbBad.ok).toBe(false);
+    const hbOk = await withTenantTx(apiPool, tenantA, (c) =>
+      heartbeatTask(c, {
+        taskId: t1!.id,
+        fenceToken: t1!.fenceToken,
+        leaseDurationMs: 10_000,
+        scope: { namespace: "ns-cov", allowedQueues: ["q-cov"], queueMode: "live" },
+      }),
+    );
+    expect(hbOk.ok).toBe(true);
+
+    const relBad = await withTenantTx(apiPool, tenantA, (c) =>
+      releaseTask(c, { taskId: t1!.id, fenceToken: "999" }),
+    );
+    expect(relBad.released).toBe(false);
+    const relOk = await withTenantTx(apiPool, tenantA, (c) =>
+      releaseTask(c, {
+        taskId: t1!.id,
+        fenceToken: t1!.fenceToken,
+        scope: { namespace: "ns-cov", allowedQueues: ["q-cov"], queueMode: "live" },
+      }),
+    );
+    expect(relOk.released).toBe(true);
+
+    // Re-claim and exercise scope FORBIDDEN + command variants (CLOCK, PATCH, RACE, TIMER + CANCEL, ACTIVITY + CANCEL) + CONTINUE_AS_NEW
+    const [t2] = await withTenantTx(apiPool, tenantA, (c) =>
+      claimTaskBatch(c, {
+        tenantId: tenantA,
+        namespace: "ns-cov",
+        queueName: "q-cov",
+        queueMode: "live",
+        taskType: "WORKFLOW_TURN",
+        limit: 1,
+        leaseDurationMs: 10_000,
+        workerId: "w-cov",
+      }),
+    );
+    const forbTurn = await withTenantTx(apiPool, tenantA, (c) =>
+      completeWorkflowTurn(
+        c,
+        t2!.id,
+        {
+          taskType: "WORKFLOW_TURN",
+          fenceToken: t2!.fenceToken,
+          expectedLastSeq: t2!.lastSeq,
+          workerBuildId: "v1",
+          outcome: "SUSPEND",
+          hasRaceResolution: false,
+          commands: [],
+        },
+        { namespace: "ns-cov", allowedQueues: ["wrong"], queueMode: "live" },
+      ),
+    );
+    expect(forbTurn.conflict).toBe("FORBIDDEN");
+
+    // STALE_HISTORY fast path
+    const staleTurn = await withTenantTx(apiPool, tenantA, (c) =>
+      completeWorkflowTurn(c, t2!.id, {
+        taskType: "WORKFLOW_TURN",
+        fenceToken: t2!.fenceToken,
+        expectedLastSeq: 999,
+        workerBuildId: "v1",
+        outcome: "COMPLETE",
+        output: input,
+        hasRaceResolution: false,
+        commands: [],
+      }),
+    );
+    expect(staleTurn.conflict).toBe("STALE_HISTORY");
+
+    // Claim coalesced turn and commit rich commands + SUSPEND
+    const [t3] = await withTenantTx(apiPool, tenantA, (c) =>
+      claimTaskBatch(c, {
+        tenantId: tenantA,
+        namespace: "ns-cov",
+        queueName: "q-cov",
+        queueMode: "live",
+        taskType: "WORKFLOW_TURN",
+        limit: 1,
+        leaseDurationMs: 10_000,
+        workerId: "w-cov",
+      }),
+    );
+    const suspendRes = await withTenantTx(apiPool, tenantA, (c) =>
+      completeWorkflowTurn(c, t3!.id, {
+        taskType: "WORKFLOW_TURN",
+        fenceToken: t3!.fenceToken,
+        expectedLastSeq: t3!.lastSeq,
+        workerBuildId: "v1",
+        outcome: "SUSPEND",
+        hasRaceResolution: false,
+        commands: [
+          { type: "RECORD_CLOCK", commandId: "root/now:0", isoTimestamp: new Date().toISOString(), epochMs: Date.now() },
+          { type: "RECORD_PATCH", commandId: "root/patch:p1", patchId: "p1", branchPath: "root" },
+          { type: "RESOLVE_RACE", commandId: "root/race:0", raceId: "root/race:0", winnerBranchKey: "a" },
+          { type: "START_TIMER", commandId: "root/sleep:0:s1", timerKey: "s1", kind: "SLEEP", fireAt: new Date(Date.now() + 60_000).toISOString() },
+          { type: "CANCEL_TIMER", commandId: "root/sleep:0:s1", scheduledSeq: 6, timerKey: "s1", reason: "done" },
+          { type: "SCHEDULE_ACTIVITY", commandId: "root/act:0:a1", activityName: "a1", input, maxAttempts: 3 },
+          { type: "CANCEL_ACTIVITY", commandId: "root/act:0:a1", scheduledSeq: 8, activityName: "a1", reason: "lost" },
+        ],
+      }),
+    );
+    expect(suspendRes.ok).toBe(true);
+
+    // Fork validation errors (missing parent, out-of-bounds, non-boundary, overrideSeq invalid)
+    await expect(
+      withTenantTx(apiPool, tenantA, (c) =>
+        createShadowFork(c, {
+          parentRunId: "00000000-0000-4000-8000-000000000099",
+          forkedFromSeq: 1,
+          actorId: "u",
+        }),
+      ),
+    ).rejects.toBeInstanceOf(ForkValidationError);
+    await expect(
+      withTenantTx(apiPool, tenantA, (c) =>
+        createShadowFork(c, { parentRunId: runId, forkedFromSeq: 9999, actorId: "u" }),
+      ),
+    ).rejects.toBeInstanceOf(ForkValidationError);
+    await expect(
+      withTenantTx(apiPool, tenantA, (c) =>
+        createShadowFork(c, { parentRunId: runId, forkedFromSeq: 2, actorId: "u" }),
+      ),
+    ).rejects.toBeInstanceOf(ForkValidationError);
+    await expect(
+      withTenantTx(apiPool, tenantA, (c) =>
+        createShadowFork(c, {
+          parentRunId: runId,
+          forkedFromSeq: 1,
+          overrideSeq: 1,
+          stepOverride: input,
+          actorId: "u",
+        }),
+      ),
+    ).rejects.toBeInstanceOf(ForkValidationError);
+
+    // Synthetic signal fork
+    const synFork = await withTenantTx(apiPool, tenantA, (c) =>
+      createShadowFork(c, {
+        parentRunId: runId,
+        forkedFromSeq: 1,
+        syntheticSignals: [{ signalName: "go", payload: input }],
+        actorId: "u",
+      }),
+    );
+    expect(synFork.lastSeq).toBe(2);
+
+    // CONTINUE_AS_NEW + FAIL + cancelWorkflowRun + unquarantineWorkflowRun error branches
+    await adminPool.query(
+      `INSERT INTO chronograph.task_queue (tenant_id, namespace, queue_name, queue_mode, task_type, run_id, payload_json, status)
+       VALUES ($1, 'ns-cov', 'q-cov', 'live', 'WORKFLOW_TURN', $2, '{}'::jsonb, 'PENDING')`,
+      [tenantA, runId],
+    );
+    const [t4] = await withTenantTx(apiPool, tenantA, (c) =>
+      claimTaskBatch(c, {
+        tenantId: tenantA,
+        namespace: "ns-cov",
+        queueName: "q-cov",
+        queueMode: "live",
+        taskType: "WORKFLOW_TURN",
+        limit: 1,
+        leaseDurationMs: 10_000,
+        workerId: "w-cov",
+      }),
+    );
+    const canRes = await withTenantTx(apiPool, tenantA, (c) =>
+      completeWorkflowTurn(c, t4!.id, {
+        taskType: "WORKFLOW_TURN",
+        fenceToken: t4!.fenceToken,
+        expectedLastSeq: t4!.lastSeq,
+        workerBuildId: "v1",
+        outcome: "CONTINUE_AS_NEW",
+        nextInput: input,
+        hasRaceResolution: false,
+        commands: [],
+      }),
+    );
+    expect(canRes.ok).toBe(true);
+    expect(canRes.nextRunId).toBeDefined();
+
+    // FAIL the continued run, then verify cancelWorkflowRun on terminal/missing and unquarantine on non-quarantined
+    const [tNext] = await withTenantTx(apiPool, tenantA, (c) =>
+      claimTaskBatch(c, {
+        tenantId: tenantA,
+        namespace: "ns-cov",
+        queueName: "q-cov",
+        queueMode: "live",
+        taskType: "WORKFLOW_TURN",
+        limit: 1,
+        leaseDurationMs: 10_000,
+        workerId: "w-cov",
+      }),
+    );
+    const failTurnRes = await withTenantTx(apiPool, tenantA, (c) =>
+      completeWorkflowTurn(c, tNext!.id, {
+        taskType: "WORKFLOW_TURN",
+        fenceToken: tNext!.fenceToken,
+        expectedLastSeq: tNext!.lastSeq,
+        workerBuildId: "v1",
+        outcome: "FAIL",
+        error: { name: "Error", message: "boom", code: "WORKFLOW_ERROR", retryable: false },
+        hasRaceResolution: false,
+        commands: [],
+      }),
+    );
+    expect(failTurnRes.ok).toBe(true);
+
+    const cancelMissing = await withTenantTx(apiPool, tenantA, (c) =>
+      cancelWorkflowRun(c, { runId: "00000000-0000-4000-8000-000000000099", actorId: "u", reason: "r" }),
+    );
+    expect(cancelMissing).toEqual({ canceled: false, status: null });
+    const cancelAlreadyTerminal = await withTenantTx(apiPool, tenantA, (c) =>
+      cancelWorkflowRun(c, { runId: canRes.nextRunId!, actorId: "u", reason: "r" }),
+    );
+    expect(cancelAlreadyTerminal).toEqual({ canceled: false, status: "FAILED" });
+    const unqNotQuarantined = await withTenantTx(apiPool, tenantA, (c) =>
+      unquarantineWorkflowRun(c, { runId: canRes.nextRunId!, actorId: "u", reason: "r" }),
+    );
+    expect(unqNotQuarantined.unquarantined).toBe(false);
+
+    // Approvals list filters + missing approval resolve + empty sweeper fast paths + withSystemTx rollback
+    const apprList = await withTenantTx(apiPool, tenantA, (c) =>
+      listApprovals(c, { status: "EXPIRED", includeShadow: true, limit: 5 }),
+    );
+    expect(Array.isArray(apprList)).toBe(true);
+    const missingAppr = await withTenantTx(apiPool, tenantA, (c) =>
+      resolveApprovalDecision(c, {
+        approvalId: "00000000-0000-4000-8000-000000000099",
+        actorId: "u",
+        decision: "APPROVED",
+      }),
+    );
+    expect(missingAppr.conflict).toBe("NOT_PENDING");
+
+    await expect(
+      withSystemTx(systemPool, async () => {
+        throw new Error("expected rollback");
+      }),
+    ).rejects.toThrow("expected rollback");
+
+    expect((await sweepDueTimersBatch(systemPool, 10)).firedCount).toBe(0);
+    expect((await sweepExpiredLeasesBatch(systemPool, 10)).reclaimedCount).toBe(0);
+    expect((await sweepUnconsumedSignalsBatch(systemPool, 10)).coalescedCount).toBe(0);
+
+    // Auth lookup misses + runs defaults + retryable failTask / FORBIDDEN branches
+    expect(await lookupTenantWebhook(apiPool, "no-such-tenant")).toBeNull();
+    expect(await lookupWorkerClient(apiPool, "no-such-worker")).toBeNull();
+    expect(
+      await withTenantTx(apiPool, tenantA, (c) =>
+        findActiveLiveRunByWorkflowId(c, { tenantId: tenantA, namespace: "default", workflowId: "missing-wf" }),
+      ),
+    ).toBeNull();
+
+    const sDefault = await startWorkflowRun(apiPool, {
+      tenantId: tenantA,
+      workflowName: "wf-default-cov",
+      workflowId: "wf-default-cov-1",
+      input,
+      traceContext: { traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" },
+    });
+    expect(sDefault.outcome).toBe("CREATED");
+    const sigDefault = await signalWorkflowRun(apiPool, {
+      tenantId: tenantA,
+      workflowId: "wf-default-cov-1",
+      signalName: "ping",
+      idempotencyKey: "idem-sig-def-1",
+      payload: input,
+      traceContext: { traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" },
+    });
+    expect(sigDefault.duplicated).toBe(false);
+
+    // Retryable failTask returns retryAfterMs & retryWakeup, and scope mismatch returns FORBIDDEN
+    const [defTurn] = await withTenantTx(apiPool, tenantA, (c) =>
+      claimTaskBatch(c, {
+        tenantId: tenantA,
+        namespace: "default",
+        queueName: "default",
+        queueMode: "live",
+        taskType: "WORKFLOW_TURN",
+        limit: 1,
+        leaseDurationMs: 10_000,
+        workerId: "w-def",
+      }),
+    );
+    const forbFail = await withTenantTx(apiPool, tenantA, (c) =>
+      failTask(
+        c,
+        defTurn!.id,
+        {
+          fenceToken: defTurn!.fenceToken,
+          workerBuildId: "v1",
+          retryable: true,
+          error: { name: "Error", message: "tmp", code: "TASK_FAILED", retryable: true },
+        },
+        { namespace: "default", allowedQueues: ["other"], queueMode: "live" },
+      ),
+    );
+    expect(forbFail.conflict).toBe("FORBIDDEN");
+
+    const staleFail = await withTenantTx(apiPool, tenantA, (c) =>
+      failTask(c, defTurn!.id, {
+        fenceToken: "999",
+        workerBuildId: "v1",
+        retryable: true,
+        error: { name: "Error", message: "tmp", code: "TASK_FAILED", retryable: true },
+      }),
+    );
+    expect(staleFail.conflict).toBe("FENCE_MISMATCH");
+
+    const retryFail = await withTenantTx(apiPool, tenantA, (c) =>
+      failTask(c, defTurn!.id, {
+        fenceToken: defTurn!.fenceToken,
+        workerBuildId: "v1",
+        retryable: true,
+        error: { name: "Error", message: "transient", code: "TASK_FAILED", retryable: true },
+      }),
+    );
+    expect(retryFail.ok).toBe(true);
+    expect(retryFail.deadLettered).toBe(false);
+    expect(retryFail.retryAfterMs).toBeGreaterThanOrEqual(100);
+    expect(retryFail.retryWakeup?.runId).toBe(sDefault.runId);
   });
 });

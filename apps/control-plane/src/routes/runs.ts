@@ -7,13 +7,17 @@ import {
   getWorkflowRun,
   listRunEvents,
   listWorkflowRuns,
+  signalWorkflowRun,
+  startWorkflowRun,
   unquarantineWorkflowRun,
   withTenantTx,
 } from "@chronograph/db";
 import {
   coerceEncodedPayload,
   isUuid,
+  PayloadTooLargeError,
   TraceContextSchema,
+  type StartRunOutcome,
   type TenantRole,
 } from "@chronograph/protocol";
 import { getTracer, injectTraceContext, withLinkedSpan } from "@chronograph/protocol/telemetry";
@@ -106,7 +110,15 @@ export function registerRunsRoutes(app: FastifyInstance, deps: RunsRoutesDeps): 
 
     const body = parsed.data;
     const workflowId = body.workflowId ?? randomUUID();
-    const encodedInput = coerceEncodedPayload(body.input);
+    let encodedInput;
+    try {
+      encodedInput = coerceEncodedPayload(body.input);
+    } catch (err) {
+      if (err instanceof PayloadTooLargeError) {
+        return reply.code(413).send({ error: err.message, code: err.code });
+      }
+      throw err;
+    }
 
     const row = await withLinkedSpan(
       getTracer("chronograph-control-plane"),
@@ -120,25 +132,21 @@ export function registerRunsRoutes(app: FastifyInstance, deps: RunsRoutesDeps): 
       },
       async () => {
         const effectiveTrace = body.traceContext ?? injectTraceContext();
-        let lastRow: { run_id: string | null; outcome: string } = {
-          run_id: null,
+        let lastRow: { runId: string | null; outcome: StartRunOutcome } = {
+          runId: null,
           outcome: "RETRYABLE_CONFLICT",
         };
         for (let attempt = 0; attempt < 3; attempt++) {
-          const res = await deps.apiPool.query<{ run_id: string | null; outcome: string }>(
-            "SELECT run_id, outcome FROM chronograph.start_run_v1($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb)",
-            [
-              principal.tenantId,
-              body.namespace,
-              body.workflowName,
-              workflowId,
-              body.queueName,
-              body.idempotencyKey ?? null,
-              JSON.stringify(encodedInput),
-              effectiveTrace ? JSON.stringify(effectiveTrace) : null,
-            ],
-          );
-          lastRow = res.rows[0]!;
+          lastRow = await startWorkflowRun(deps.apiPool, {
+            tenantId: principal.tenantId,
+            namespace: body.namespace,
+            workflowName: body.workflowName,
+            workflowId,
+            queueName: body.queueName,
+            idempotencyKey: body.idempotencyKey ?? null,
+            input: encodedInput,
+            traceContext: effectiveTrace,
+          });
           if (lastRow.outcome !== "RETRYABLE_CONFLICT") break;
           await new Promise((r) => setTimeout(r, 15 * (attempt + 1)));
         }
@@ -157,27 +165,30 @@ export function registerRunsRoutes(app: FastifyInstance, deps: RunsRoutesDeps): 
     if (row.outcome === "ACTIVE_CONFLICT") {
       return reply.code(409).send({
         error: "An active run already exists for this workflowId",
-        runId: row.run_id,
+        runId: row.runId,
         outcome: row.outcome,
       });
     }
 
-    if (row.outcome === "CREATED" && row.run_id) {
-      deps.wakeupBus.publish([
-        {
-          tenantId: principal.tenantId,
-          queueName: body.queueName,
-          queueMode: "live",
-          taskType: "WORKFLOW_TURN",
-          runId: row.run_id,
-        },
-      ]);
-      deps.wakeupBus.publishRunEvent(row.run_id, 1);
-      deps.wakeupBus.publishTenantRunUpdate(principal.tenantId, row.run_id);
-      return reply.code(201).send({ runId: row.run_id, outcome: row.outcome });
+    if (row.outcome === "CREATED" && row.runId) {
+      deps.wakeupBus.notifyRunCommitted({
+        tenantId: principal.tenantId,
+        runId: row.runId,
+        lastSeq: 1,
+        wakeups: [
+          {
+            tenantId: principal.tenantId,
+            queueName: body.queueName,
+            queueMode: "live",
+            taskType: "WORKFLOW_TURN",
+            runId: row.runId,
+          },
+        ],
+      });
+      return reply.code(201).send({ runId: row.runId, outcome: row.outcome });
     }
 
-    return reply.code(200).send({ runId: row.run_id, outcome: row.outcome });
+    return reply.code(200).send({ runId: row.runId, outcome: row.outcome });
   });
 
   app.get<{ Params: { id: string } }>("/v1/runs/:id", async (req, reply) => {
@@ -249,7 +260,15 @@ export function registerRunsRoutes(app: FastifyInstance, deps: RunsRoutesDeps): 
       targetRunId = run.id;
     }
 
-    const encodedPayload = coerceEncodedPayload(body.payload);
+    let encodedPayload;
+    try {
+      encodedPayload = coerceEncodedPayload(body.payload);
+    } catch (err) {
+      if (err instanceof PayloadTooLargeError) {
+        return reply.code(413).send({ error: err.message, code: err.code });
+      }
+      throw err;
+    }
     const idemKey = body.idempotencyKey ?? randomUUID();
 
     const row = await withLinkedSpan(
@@ -264,40 +283,36 @@ export function registerRunsRoutes(app: FastifyInstance, deps: RunsRoutesDeps): 
       },
       async () => {
         const effectiveTrace = body.traceContext ?? injectTraceContext();
-        const res = await deps.apiPool.query<{ signal_id: string; duplicated: boolean }>(
-          "SELECT signal_id::text, duplicated FROM chronograph.signal_run_v1($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb)",
-          [
-            principal.tenantId,
-            targetNamespace,
-            targetWorkflowId,
-            body.signalName,
-            idemKey,
-            JSON.stringify(encodedPayload),
-            effectiveTrace ? JSON.stringify(effectiveTrace) : null,
-          ],
-        );
-        return res.rows[0]!;
+        return signalWorkflowRun(deps.apiPool, {
+          tenantId: principal.tenantId,
+          namespace: targetNamespace,
+          workflowId: targetWorkflowId,
+          signalName: body.signalName,
+          idempotencyKey: idemKey,
+          payload: encodedPayload,
+          traceContext: effectiveTrace,
+        });
       },
     );
 
     if (!row.duplicated && targetQueueName) {
-      deps.wakeupBus.publish([
-        {
-          tenantId: principal.tenantId,
-          queueName: targetQueueName,
-          queueMode: "live",
-          taskType: "WORKFLOW_TURN",
-          ...(targetRunId !== null ? { runId: targetRunId } : {}),
-        },
-      ]);
-      if (targetRunId) {
-        deps.wakeupBus.publishRunEvent(targetRunId, 0);
-        deps.wakeupBus.publishTenantRunUpdate(principal.tenantId, targetRunId);
-      }
+      deps.wakeupBus.notifyRunCommitted({
+        tenantId: principal.tenantId,
+        ...(targetRunId !== null ? { runId: targetRunId } : {}),
+        wakeups: [
+          {
+            tenantId: principal.tenantId,
+            queueName: targetQueueName,
+            queueMode: "live",
+            taskType: "WORKFLOW_TURN",
+            ...(targetRunId !== null ? { runId: targetRunId } : {}),
+          },
+        ],
+      });
     }
 
     return reply.code(202).send({
-      signalId: row.signal_id,
+      signalId: row.signalId,
       duplicated: row.duplicated,
     });
   });
@@ -327,8 +342,10 @@ export function registerRunsRoutes(app: FastifyInstance, deps: RunsRoutesDeps): 
     if (!res.canceled) {
       return reply.code(409).send({ error: `Run is already terminal (${res.status})`, status: res.status });
     }
-    deps.wakeupBus.publishRunEvent(req.params.id, 0);
-    deps.wakeupBus.publishTenantRunUpdate(principal.tenantId, req.params.id);
+    deps.wakeupBus.notifyRunCommitted({
+      tenantId: principal.tenantId,
+      runId: req.params.id,
+    });
     return { canceled: true, status: res.status };
   });
 
@@ -354,19 +371,22 @@ export function registerRunsRoutes(app: FastifyInstance, deps: RunsRoutesDeps): 
     if (!res.unquarantined) {
       return reply.code(409).send({ error: "Run is not in QUARANTINED_NONDETERMINISM status or not found" });
     }
-    if (res.tenantId && res.queueName) {
-      deps.wakeupBus.publish([
-        {
-          tenantId: res.tenantId,
-          queueName: res.queueName,
-          queueMode: res.queueMode ?? "live",
-          taskType: "WORKFLOW_TURN",
-          runId: req.params.id,
-        },
-      ]);
-    }
-    deps.wakeupBus.publishRunEvent(req.params.id, 0);
-    deps.wakeupBus.publishTenantRunUpdate(principal.tenantId, req.params.id);
+    deps.wakeupBus.notifyRunCommitted({
+      tenantId: principal.tenantId,
+      runId: req.params.id,
+      wakeups:
+        res.tenantId && res.queueName
+          ? [
+              {
+                tenantId: res.tenantId,
+                queueName: res.queueName,
+                queueMode: res.queueMode ?? "live",
+                taskType: "WORKFLOW_TURN",
+                runId: req.params.id,
+              },
+            ]
+          : [],
+    });
     return { unquarantined: true };
   });
 }

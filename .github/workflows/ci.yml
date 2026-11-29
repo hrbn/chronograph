@@ -22,7 +22,7 @@ jobs:
       - run: pnpm build
       - run: pnpm typecheck
       - run: pnpm lint
-      - run: pnpm test
+      - run: pnpm test:coverage:core
 
   integration:
     name: PostgreSQL 17 & Redis Integration Tests
@@ -39,7 +39,7 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
-      - run: pnpm test:integration
+      - run: pnpm test:coverage:db
 
   security:
     name: Negative Security & WebAuthn Integration Suite

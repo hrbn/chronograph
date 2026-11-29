@@ -2,11 +2,11 @@ import { randomUUID } from "node:crypto";
 import {
   ActivityFailureError,
   ApprovalExpiredError,
-  ChronographError,
   defaultPayloadCodec,
   NonDeterminismError,
   NonRetryableError,
   SignalTimeoutError,
+  toSerializedErrorEnvelope,
   type PayloadCodec,
   type QuarantineDiff,
   type SerializedErrorEnvelope,
@@ -85,22 +85,7 @@ function flushMicrotasks(): Promise<void> {
 }
 
 function toErrorEnvelope(err: unknown): SerializedErrorEnvelope {
-  if (err instanceof ChronographError) return err.toEnvelope();
-  if (err instanceof Error) {
-    return {
-      name: err.name,
-      message: err.message,
-      code: "WORKFLOW_ERROR",
-      retryable: false,
-      ...(err.stack !== undefined ? { stack: err.stack } : {}),
-    };
-  }
-  return {
-    name: "Error",
-    message: String(err),
-    code: "WORKFLOW_ERROR",
-    retryable: false,
-  };
+  return toSerializedErrorEnvelope(err, "WORKFLOW_ERROR", false).envelope;
 }
 
 function parentBranchPath(commandId: string): string {
@@ -228,8 +213,33 @@ export async function replayWorkflowTurn(opts: ReplayTurnOptions): Promise<Repla
   function guardCommandBudget(): void {
     turnCommandOps += 1;
     if (turnCommandOps > maxTicks) {
-      throw new NonRetryableError(`Workflow turn exceeded microtask tick guard (${maxTicks})`);
+      throw new NonRetryableError(`Workflow turn exceeded command budget guard (${maxTicks})`);
     }
+  }
+
+  function matchRecordedIntent<T extends WorkflowEvent["eventType"]>(
+    branchPath: string,
+    commandId: string,
+    expectedType: T,
+    actualLabel: string,
+    predicate?: (ev: Extract<WorkflowEvent, { eventType: T }>) => boolean,
+  ): Extract<WorkflowEvent, { eventType: T }> | null {
+    const expected = consumeBranchIntent(branchPath);
+    if (!expected) return null;
+    if (
+      expected.commandId !== commandId ||
+      expected.eventType !== expectedType ||
+      (predicate && !predicate(expected as Extract<WorkflowEvent, { eventType: T }>))
+    ) {
+      recordDivergence(
+        expected.seq,
+        commandId,
+        describeEvent(expected),
+        actualLabel,
+        expected.workerBuildId,
+      );
+    }
+    return expected as Extract<WorkflowEvent, { eventType: T }>;
   }
 
   function recordDivergence(seq: number, commandId: string, expected: string, actual: string, originalBuildId: string | null): never {
@@ -334,7 +344,7 @@ export async function replayWorkflowTurn(opts: ReplayTurnOptions): Promise<Repla
           deferred.reject(
             new ActivityFailureError(ev.payload.error.message, {
               activityName: ev.payload.activityName,
-              attempt: 1,
+              attempt: ev.payload.attempt ?? 1,
               retryable: ev.payload.error.retryable,
               ...(ev.payload.error.details !== undefined ? { details: ev.payload.error.details } : {}),
             }),
@@ -371,21 +381,14 @@ export async function replayWorkflowTurn(opts: ReplayTurnOptions): Promise<Repla
         callOpts?: ActivityCallOptions,
       ): Promise<TOutput> {
         const commandId = scope.next("act", def.name);
-        const expected = consumeBranchIntent(scope.path);
+        const expected = matchRecordedIntent(
+          scope.path,
+          commandId,
+          "ACTIVITY_SCHEDULED",
+          `ACTIVITY_SCHEDULED(${def.name})`,
+          (ev) => ev.payload.activityName === def.name,
+        );
         if (expected) {
-          if (
-            expected.commandId !== commandId ||
-            expected.eventType !== "ACTIVITY_SCHEDULED" ||
-            expected.payload.activityName !== def.name
-          ) {
-            recordDivergence(
-              expected.seq,
-              commandId,
-              describeEvent(expected),
-              `ACTIVITY_SCHEDULED(${def.name})`,
-              expected.workerBuildId,
-            );
-          }
           openScheduledByCommandId.set(commandId, {
             kind: "ACTIVITY",
             scheduledSeq: expected.seq,
@@ -399,6 +402,7 @@ export async function replayWorkflowTurn(opts: ReplayTurnOptions): Promise<Repla
         const encodedInput = codec.encode(input);
         guardCommandBudget();
         const queueOverride = callOpts?.queue ?? def.queue;
+        const configuredTimeoutMs = callOpts?.timeoutMs ?? def.timeoutMs;
         bufferedCommands.push({
           type: "SCHEDULE_ACTIVITY",
           commandId,
@@ -406,7 +410,7 @@ export async function replayWorkflowTurn(opts: ReplayTurnOptions): Promise<Repla
           ...(queueOverride !== undefined ? { queueName: queueOverride } : {}),
           input: encodedInput,
           maxAttempts: callOpts?.retry?.maxAttempts ?? def.retry?.maxAttempts ?? 3,
-          timeoutMs: callOpts?.timeoutMs ?? def.timeoutMs ?? 30_000,
+          ...(configuredTimeoutMs !== undefined ? { timeoutMs: configuredTimeoutMs } : {}),
         });
         const d = createDeferred<TOutput>();
         pendingByCommandId.set(commandId, d as Deferred);
@@ -415,21 +419,14 @@ export async function replayWorkflowTurn(opts: ReplayTurnOptions): Promise<Repla
 
       sleep(key: string, duration: DurationInput): Promise<void> {
         const commandId = scope.next("sleep", key);
-        const expected = consumeBranchIntent(scope.path);
+        const expected = matchRecordedIntent(
+          scope.path,
+          commandId,
+          "TIMER_STARTED",
+          `TIMER_STARTED(${key})`,
+          (ev) => ev.payload.timerKey === key,
+        );
         if (expected) {
-          if (
-            expected.commandId !== commandId ||
-            expected.eventType !== "TIMER_STARTED" ||
-            expected.payload.timerKey !== key
-          ) {
-            recordDivergence(
-              expected.seq,
-              commandId,
-              describeEvent(expected),
-              `TIMER_STARTED(${key})`,
-              expected.workerBuildId,
-            );
-          }
           openScheduledByCommandId.set(commandId, {
             kind: "TIMER",
             scheduledSeq: expected.seq,
@@ -516,21 +513,14 @@ export async function replayWorkflowTurn(opts: ReplayTurnOptions): Promise<Repla
 
       waitForApproval(key: string, apprOpts: WaitForApprovalOptions): Promise<ApprovalResult> {
         const commandId = scope.next("appr", key);
-        const expected = consumeBranchIntent(scope.path);
+        const expected = matchRecordedIntent(
+          scope.path,
+          commandId,
+          "APPROVAL_REQUESTED",
+          `APPROVAL_REQUESTED(${key})`,
+          (ev) => ev.payload.approvalKey === key,
+        );
         if (expected) {
-          if (
-            expected.commandId !== commandId ||
-            expected.eventType !== "APPROVAL_REQUESTED" ||
-            expected.payload.approvalKey !== key
-          ) {
-            recordDivergence(
-              expected.seq,
-              commandId,
-              describeEvent(expected),
-              `APPROVAL_REQUESTED(${key})`,
-              expected.workerBuildId,
-            );
-          }
           const d = createDeferred<ApprovalResult>();
           pendingByCommandId.set(commandId, d as Deferred);
           return d.promise;
@@ -556,11 +546,8 @@ export async function replayWorkflowTurn(opts: ReplayTurnOptions): Promise<Repla
 
       async now(): Promise<Date> {
         const commandId = scope.next("now");
-        const expected = consumeBranchIntent(scope.path);
+        const expected = matchRecordedIntent(scope.path, commandId, "CLOCK_RECORDED", "CLOCK_RECORDED");
         if (expected) {
-          if (expected.commandId !== commandId || expected.eventType !== "CLOCK_RECORDED") {
-            recordDivergence(expected.seq, commandId, describeEvent(expected), "CLOCK_RECORDED", expected.workerBuildId);
-          }
           return new Date(expected.payload.epochMs);
         }
         guardCommandBudget();
@@ -576,11 +563,8 @@ export async function replayWorkflowTurn(opts: ReplayTurnOptions): Promise<Repla
 
       async randomUuid(): Promise<string> {
         const commandId = scope.next("uuid");
-        const expected = consumeBranchIntent(scope.path);
+        const expected = matchRecordedIntent(scope.path, commandId, "UUID_RECORDED", "UUID_RECORDED");
         if (expected) {
-          if (expected.commandId !== commandId || expected.eventType !== "UUID_RECORDED") {
-            recordDivergence(expected.seq, commandId, describeEvent(expected), "UUID_RECORDED", expected.workerBuildId);
-          }
           return expected.payload.uuid;
         }
         guardCommandBudget();
@@ -850,7 +834,7 @@ export async function replayWorkflowTurn(opts: ReplayTurnOptions): Promise<Repla
         kind: "QUARANTINE",
         diff: {
           seq: earliestUnconsumed.seq,
-          commandId: earliestUnconsumed.commandId ?? parentBranchPath(""),
+          commandId: earliestUnconsumed.commandId ?? "root",
           expected: describeEvent(earliestUnconsumed),
           actual: actualOutcome,
           originalBuildId: earliestUnconsumed.workerBuildId,

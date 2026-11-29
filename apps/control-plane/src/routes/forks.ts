@@ -10,7 +10,9 @@ import {
 import {
   coerceEncodedPayload,
   ForkRunRequestSchema,
+  ForkValidationError,
   isUuid,
+  PayloadTooLargeError,
 } from "@chronograph/protocol";
 import { getTracer, injectTraceContext, withLinkedSpan } from "@chronograph/protocol/telemetry";
 import {
@@ -85,9 +87,12 @@ export function registerForkRoutes(app: FastifyInstance, deps: ForkRoutesDeps): 
         return reply.code(404).send({ error: "Parent run not found" });
       }
 
-      deps.wakeupBus.publish([result.wakeup]);
-      deps.wakeupBus.publishRunEvent(result.runId, result.lastSeq);
-      deps.wakeupBus.publishTenantRunUpdate(principal.tenantId, result.runId);
+      deps.wakeupBus.notifyRunCommitted({
+        tenantId: principal.tenantId,
+        runId: result.runId,
+        lastSeq: result.lastSeq,
+        wakeups: [result.wakeup],
+      });
 
       return reply.code(201).send({
         runId: result.runId,
@@ -97,8 +102,13 @@ export function registerForkRoutes(app: FastifyInstance, deps: ForkRoutesDeps): 
         isShadow: true,
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return reply.code(400).send({ error: msg });
+      if (err instanceof PayloadTooLargeError) {
+        return reply.code(413).send({ error: err.message, code: err.code });
+      }
+      if (err instanceof ForkValidationError) {
+        return reply.code(400).send({ error: err.message, code: err.code });
+      }
+      throw err;
     }
   });
 

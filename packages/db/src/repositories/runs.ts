@@ -1,12 +1,97 @@
 import type pg from "pg";
 import type {
+  EncodedPayload,
   QuarantineDiff,
   QueueMode,
+  StartRunOutcome,
   TraceContext,
   WorkflowRunStatus,
   WorkflowRunSummary,
 } from "@chronograph/protocol";
 import { appendWorkflowEvent } from "./events.js";
+import {
+  cleanupOpenRunResources,
+  enqueueCoalescedWorkflowTurn,
+  toQueueMode,
+  toTurnRunRef,
+} from "./tasks.js";
+
+export type PgQueryable = Pick<pg.Pool, "query"> | Pick<pg.PoolClient, "query">;
+
+export async function startWorkflowRun(
+  db: PgQueryable,
+  params: {
+    tenantId: string;
+    namespace?: string;
+    workflowName: string;
+    workflowId: string;
+    queueName?: string;
+    idempotencyKey?: string | null;
+    input: EncodedPayload;
+    traceContext?: TraceContext | null;
+  },
+): Promise<{ runId: string | null; outcome: StartRunOutcome }> {
+  const res = await db.query<{ run_id: string | null; outcome: StartRunOutcome }>(
+    `SELECT run_id, outcome
+     FROM chronograph.start_run_v1($1::uuid, $2::text, $3::text, $4::text, $5::text, $6::text, $7::jsonb, $8::jsonb)`,
+    [
+      params.tenantId,
+      params.namespace ?? "default",
+      params.workflowName,
+      params.workflowId,
+      params.queueName ?? "default",
+      params.idempotencyKey ?? null,
+      JSON.stringify(params.input),
+      params.traceContext ? JSON.stringify(params.traceContext) : null,
+    ],
+  );
+  const row = res.rows[0]!;
+  return { runId: row.run_id, outcome: row.outcome };
+}
+
+export async function signalWorkflowRun(
+  db: PgQueryable,
+  params: {
+    tenantId: string;
+    namespace?: string;
+    workflowId: string;
+    signalName: string;
+    idempotencyKey: string;
+    payload: EncodedPayload;
+    traceContext?: TraceContext | null;
+  },
+): Promise<{ signalId: string; duplicated: boolean }> {
+  const res = await db.query<{ signal_id: string; duplicated: boolean }>(
+    `SELECT signal_id::text AS signal_id, duplicated
+     FROM chronograph.signal_run_v1($1::uuid, $2::text, $3::text, $4::text, $5::text, $6::jsonb, $7::jsonb)`,
+    [
+      params.tenantId,
+      params.namespace ?? "default",
+      params.workflowId,
+      params.signalName,
+      params.idempotencyKey,
+      JSON.stringify(params.payload),
+      params.traceContext ? JSON.stringify(params.traceContext) : null,
+    ],
+  );
+  const row = res.rows[0]!;
+  return { signalId: row.signal_id, duplicated: row.duplicated };
+}
+
+export async function findActiveLiveRunByWorkflowId(
+  client: pg.PoolClient,
+  params: { tenantId: string; namespace: string; workflowId: string },
+): Promise<{ id: string; queueName: string } | null> {
+  const res = await client.query<{ id: string; queue_name: string }>(
+    `SELECT id, queue_name FROM chronograph.workflow_runs
+     WHERE tenant_id = $1 AND namespace = $2 AND workflow_id = $3
+       AND status IN ('RUNNING', 'SUSPENDED') AND is_shadow = false
+     LIMIT 1`,
+    [params.tenantId, params.namespace, params.workflowId],
+  );
+  const row = res.rows[0];
+  return row ? { id: row.id, queueName: row.queue_name } : null;
+}
 
 interface RunRow {
   id: string;
@@ -127,34 +212,8 @@ export async function cancelWorkflowRun(
     return { canceled: false, status: run.status };
   }
 
-  // 2. approval_requests
-  await client.query(
-    `UPDATE chronograph.approval_requests
-     SET status = 'EXPIRED', decided_at = now(), decision_reason = $2
-     WHERE run_id = $1 AND status = 'PENDING'`,
-    [run.id, `Run canceled: ${opts.reason}`],
-  );
-
-  // 3. timers
-  await client.query(
-    `UPDATE chronograph.timers
-     SET canceled_at = now()
-     WHERE run_id = $1 AND fired_at IS NULL AND canceled_at IS NULL`,
-    [run.id],
-  );
-
-  // 5. task_queue: delete PENDING rows, flag LEASED rows with cancel_requested = true
-  await client.query(
-    `DELETE FROM chronograph.task_queue
-     WHERE run_id = $1 AND status = 'PENDING'`,
-    [run.id],
-  );
-  await client.query(
-    `UPDATE chronograph.task_queue
-     SET cancel_requested = true
-     WHERE run_id = $1 AND status = 'LEASED'`,
-    [run.id],
-  );
+  // 2 -> 3 -> 5: cancel open approvals, timers, and pending/leased tasks
+  await cleanupOpenRunResources(client, run.id, `Run canceled: ${opts.reason}`);
 
   // 6. workflow_events + lifecycle status transition
   const nextSeq = run.last_seq + 1;
@@ -205,6 +264,11 @@ export async function unquarantineWorkflowRun(
     return { unquarantined: false };
   }
 
+  // 5. Enqueue coalesced WORKFLOW_TURN BEFORE appending #6 workflow_events
+  const queueMode: QueueMode = toQueueMode(run.is_shadow);
+  await enqueueCoalescedWorkflowTurn(client, toTurnRunRef(run, opts.traceContext ?? null));
+
+  // 6. Append WORKFLOW_UNQUARANTINED + transition status back to RUNNING
   const nextSeq = run.last_seq + 1;
   await appendWorkflowEvent(client, {
     runId: run.id,
@@ -223,23 +287,6 @@ export async function unquarantineWorkflowRun(
          updated_at = now()
      WHERE id = $1`,
     [run.id, nextSeq],
-  );
-
-  const queueMode: QueueMode = run.is_shadow ? "shadow" : "live";
-  await client.query(
-    `INSERT INTO chronograph.task_queue (
-       tenant_id, namespace, queue_name, queue_mode, task_type,
-       run_id, payload_json, status, trace_context
-     ) VALUES ($1, $2, $3, $4, 'WORKFLOW_TURN', $5, '{}'::jsonb, 'PENDING', $6::jsonb)
-     ON CONFLICT DO NOTHING`,
-    [
-      run.tenant_id,
-      run.namespace,
-      run.queue_name,
-      queueMode,
-      run.id,
-      opts.traceContext ? JSON.stringify(opts.traceContext) : null,
-    ],
   );
 
   return { unquarantined: true, queueName: run.queue_name, queueMode, tenantId: run.tenant_id };

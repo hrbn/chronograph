@@ -2,7 +2,9 @@ import canonicalizeImport from "canonicalize";
 import SuperJSON from "superjson";
 import {
   ActivityFailureError,
+  ActivityTimeoutError,
   ApprovalExpiredError,
+  ForkValidationError,
   NonDeterminismError,
   NonRetryableError,
   PayloadTooLargeError,
@@ -118,6 +120,44 @@ superjson.registerCustom<
   },
   "chronograph:NonDeterminismError",
 );
+
+superjson.registerCustom<ActivityTimeoutError, { activityName: string; timeoutMs: number }>(
+  {
+    isApplicable: (v): v is ActivityTimeoutError => v instanceof ActivityTimeoutError,
+    serialize: (v) => ({ activityName: v.activityName, timeoutMs: v.timeoutMs }),
+    deserialize: (d) => new ActivityTimeoutError(d.activityName, d.timeoutMs),
+  },
+  "chronograph:ActivityTimeoutError",
+);
+
+superjson.registerCustom<PayloadTooLargeError, { byteLength: number; maxBytes: number }>(
+  {
+    isApplicable: (v): v is PayloadTooLargeError => v instanceof PayloadTooLargeError,
+    serialize: (v) => ({ byteLength: v.byteLength, maxBytes: v.maxBytes }),
+    deserialize: (d) => new PayloadTooLargeError(d.byteLength, d.maxBytes),
+  },
+  "chronograph:PayloadTooLargeError",
+);
+
+superjson.registerCustom<ForkValidationError, { message: string; detailsJson?: string }>(
+  {
+    isApplicable: (v): v is ForkValidationError => v instanceof ForkValidationError,
+    serialize: (v) => ({
+      message: v.message,
+      ...(v.details !== undefined ? { detailsJson: JSON.stringify(v.details) } : {}),
+    }),
+    deserialize: (d) =>
+      new ForkValidationError(
+        d.message,
+        d.detailsJson !== undefined ? (JSON.parse(d.detailsJson) as Record<string, unknown>) : undefined,
+      ),
+  },
+  "chronograph:ForkValidationError",
+);
+
+export function jsonUtf8ByteLength(value: unknown): number {
+  return textEncoder.encode(JSON.stringify(value)).byteLength;
+}
 
 export function createPayloadCodec(maxUtf8Bytes = MAX_PAYLOAD_UTF8_BYTES): PayloadCodec {
   return {

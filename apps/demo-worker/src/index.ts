@@ -43,7 +43,7 @@ async function main(): Promise<void> {
   const devTenantId = process.env.CHRONOGRAPH_DEV_TENANT_ID;
   const leaseDurationMs = Number(process.env.CHRONOGRAPH_LEASE_DURATION_MS ?? "30000");
   const pollWaitMs = Number(process.env.CHRONOGRAPH_POLL_WAIT_MS ?? "5000");
-  const drainTimeoutMs = Number(process.env.CHRONOGRAPH_DRAIN_TIMEOUT_MS ?? "25000");
+  const drainTimeoutMs = Number(process.env.CHRONOGRAPH_DRAIN_TIMEOUT_MS ?? "30000");
   const concurrency = Number(process.env.CHRONOGRAPH_CONCURRENCY ?? "4");
   const maxBatchSize = Number(process.env.CHRONOGRAPH_MAX_BATCH_SIZE ?? String(Math.max(4, concurrency)));
   const workerBuildId = process.env.CHRONOGRAPH_WORKER_BUILD_ID ?? "demo-v1";

@@ -1,6 +1,7 @@
 import type pg from "pg";
 import {
   canonicalJsonDigest,
+  MAX_OPEN_SEQ,
   type ClaimedTask,
   type CompleteActivityRequest,
   type CompleteTurnRequest,
@@ -12,8 +13,127 @@ import {
   type TaskType,
   type TraceContext,
   type WorkflowCommand,
+  type WorkflowRunStatus,
 } from "@chronograph/protocol";
 import { appendWorkflowEvent } from "./events.js";
+
+export function toQueueMode(isShadow: boolean): QueueMode {
+  return isShadow ? "shadow" : "live";
+}
+
+export function isRunnableStatus(status: WorkflowRunStatus): boolean {
+  return status === "RUNNING" || status === "SUSPENDED";
+}
+
+export interface TurnRunRef {
+  id: string;
+  tenantId: string;
+  namespace: string;
+  queueName: string;
+  isShadow: boolean;
+  traceContext?: TraceContext | null;
+}
+
+export function toTurnRunRef(
+  run: {
+    id: string;
+    tenant_id: string;
+    namespace: string;
+    queue_name: string;
+    is_shadow: boolean;
+  },
+  traceContext?: TraceContext | null,
+): TurnRunRef {
+  return {
+    id: run.id,
+    tenantId: run.tenant_id,
+    namespace: run.namespace,
+    queueName: run.queue_name,
+    isShadow: run.is_shadow,
+    traceContext: traceContext ?? null,
+  };
+}
+
+/**
+ * Cancels all open approvals (#2), unfired timers (#3), and pending/leased tasks (#5)
+ * for a run transitioning to a terminal state, strictly preserving global lock order.
+ */
+export async function cleanupOpenRunResources(
+  client: pg.PoolClient,
+  runId: string,
+  reason: string,
+  opts?: { skipTaskId?: string },
+): Promise<void> {
+  // 2. approval_requests
+  await client.query(
+    `UPDATE chronograph.approval_requests
+     SET status = 'EXPIRED', decided_at = now(), decision_reason = $2
+     WHERE run_id = $1 AND status = 'PENDING'`,
+    [runId, reason],
+  );
+
+  // 3. timers
+  await client.query(
+    `UPDATE chronograph.timers
+     SET canceled_at = now()
+     WHERE run_id = $1 AND fired_at IS NULL AND canceled_at IS NULL`,
+    [runId],
+  );
+
+  // 5. task_queue: delete PENDING rows, flag LEASED rows with cancel_requested = true
+  if (opts?.skipTaskId) {
+    await client.query(
+      `DELETE FROM chronograph.task_queue
+       WHERE run_id = $1 AND status = 'PENDING' AND id <> $2`,
+      [runId, opts.skipTaskId],
+    );
+    await client.query(
+      `UPDATE chronograph.task_queue
+       SET cancel_requested = true
+       WHERE run_id = $1 AND status = 'LEASED' AND id <> $2`,
+      [runId, opts.skipTaskId],
+    );
+  } else {
+    await client.query(
+      `DELETE FROM chronograph.task_queue
+       WHERE run_id = $1 AND status = 'PENDING'`,
+      [runId],
+    );
+    await client.query(
+      `UPDATE chronograph.task_queue
+       SET cancel_requested = true
+       WHERE run_id = $1 AND status = 'LEASED'`,
+      [runId],
+    );
+  }
+}
+
+async function lookupTaskScope(
+  client: pg.PoolClient,
+  taskId: string,
+  scope?: WorkerScope,
+): Promise<{ ok: true; runId: string } | { ok: false; conflict: "FENCE_MISMATCH" | "FORBIDDEN" }> {
+  const taskMeta = await client.query<{
+    run_id: string;
+    namespace: string;
+    queue_name: string;
+    queue_mode: QueueMode;
+  }>(
+    "SELECT run_id, namespace, queue_name, queue_mode FROM chronograph.task_queue WHERE id = $1",
+    [taskId],
+  );
+  const meta = taskMeta.rows[0];
+  if (!meta) return { ok: false, conflict: "FENCE_MISMATCH" };
+  if (
+    scope &&
+    (meta.namespace !== scope.namespace ||
+      meta.queue_mode !== scope.queueMode ||
+      !scope.allowedQueues.includes(meta.queue_name))
+  ) {
+    return { ok: false, conflict: "FORBIDDEN" };
+  }
+  return { ok: true, runId: meta.run_id };
+}
 
 export interface WakeupHint {
   tenantId: string;
@@ -48,7 +168,7 @@ export async function assertRunInWorkerScope(
   );
   const run = res.rows[0];
   if (!run) return { ok: false, reason: "NOT_FOUND" };
-  const runMode: QueueMode = run.is_shadow ? "shadow" : "live";
+  const runMode: QueueMode = toQueueMode(run.is_shadow);
   if (
     run.namespace !== scope.namespace ||
     runMode !== scope.queueMode ||
@@ -79,16 +199,9 @@ export async function countActiveLeasesByWorker(
 
 export async function enqueueCoalescedWorkflowTurn(
   client: pg.PoolClient,
-  run: {
-    id: string;
-    tenantId: string;
-    namespace: string;
-    queueName: string;
-    isShadow: boolean;
-    traceContext?: TraceContext | null;
-  },
+  run: TurnRunRef,
 ): Promise<{ enqueued: boolean }> {
-  const queueMode: QueueMode = run.isShadow ? "shadow" : "live";
+  const queueMode: QueueMode = toQueueMode(run.isShadow);
   const ins = await client.query<{ id: string }>(
     `INSERT INTO chronograph.task_queue (
        tenant_id, namespace, queue_name, queue_mode, task_type,
@@ -250,7 +363,7 @@ export async function claimTaskBatch(
       fence_token: string;
       attempt: number;
       max_attempts: number;
-      timeout_ms: number;
+      timeout_ms: number | null;
       leased_until: Date;
       available_at: Date;
       server_now: Date;
@@ -374,7 +487,7 @@ export async function claimTaskBatch(
         fenceToken: row.fence_token,
         attempt: row.attempt,
         maxAttempts: row.max_attempts,
-        timeoutMs: row.timeout_ms,
+        ...(row.timeout_ms !== null ? { timeoutMs: row.timeout_ms } : {}),
         ...(activityInvocationIndex !== undefined ? { activityInvocationIndex } : {}),
         leasedUntil: row.leased_until.toISOString(),
         lastSeq: run.last_seq,
@@ -467,31 +580,14 @@ export async function completeActivityTask(
   scope?: WorkerScope,
 ): Promise<{
   ok: boolean;
-  conflict?: "FENCE_MISMATCH" | "FORBIDDEN";
+  conflict?: "FENCE_MISMATCH" | "FORBIDDEN" | "RUN_NOT_RUNNABLE";
   wakeups: WakeupHint[];
   runId?: string;
   workflowName?: string;
   lastSeq?: number;
 }> {
-  const taskMeta = await client.query<{
-    run_id: string;
-    namespace: string;
-    queue_name: string;
-    queue_mode: QueueMode;
-  }>(
-    "SELECT run_id, namespace, queue_name, queue_mode FROM chronograph.task_queue WHERE id = $1",
-    [taskId],
-  );
-  const meta = taskMeta.rows[0];
-  if (!meta) return { ok: false, conflict: "FENCE_MISMATCH", wakeups: [] };
-  if (
-    scope &&
-    (meta.namespace !== scope.namespace ||
-      meta.queue_mode !== scope.queueMode ||
-      !scope.allowedQueues.includes(meta.queue_name))
-  ) {
-    return { ok: false, conflict: "FORBIDDEN", wakeups: [] };
-  }
+  const checked = await lookupTaskScope(client, taskId, scope);
+  if (!checked.ok) return { ok: false, conflict: checked.conflict, wakeups: [] };
 
   // 1. Lock workflow_runs
   const runRes = await client.query<{
@@ -501,29 +597,29 @@ export async function completeActivityTask(
     workflow_name: string;
     queue_name: string;
     is_shadow: boolean;
-    status: string;
+    status: WorkflowRunStatus;
     last_seq: number;
   }>(
     `SELECT id, tenant_id, namespace, workflow_name, queue_name, is_shadow, status, last_seq
      FROM chronograph.workflow_runs
      WHERE id = $1
      FOR UPDATE`,
-    [meta.run_id],
+    [checked.runId],
   );
   const run = runRes.rows[0];
   if (!run) return { ok: false, conflict: "FENCE_MISMATCH", wakeups: [] };
 
-  // Never execute turns for terminal or quarantined runs; retire the stale turn if still present
-  if (run.status !== "RUNNING" && run.status !== "SUSPENDED") {
+  // Never append ACTIVITY_COMPLETED to terminal or quarantined runs; retire the stale activity task cleanly
+  if (!isRunnableStatus(run.status)) {
     await client.query(
       `DELETE FROM chronograph.task_queue
-       WHERE id = $1 AND run_id = $2 AND task_type = 'WORKFLOW_TURN' AND fence_token = $3`,
+       WHERE id = $1 AND run_id = $2 AND task_type = 'ACTIVITY' AND fence_token = $3`,
       [taskId, run.id, req.fenceToken],
     );
-    return { ok: false, conflict: "FENCE_MISMATCH", wakeups: [] };
+    return { ok: false, conflict: "RUN_NOT_RUNNABLE", wakeups: [], runId: run.id, workflowName: run.workflow_name };
   }
 
-  // 5. Delete task_queue row guarded by fence_token
+  // 5. Delete leased ACTIVITY task guarded by fence_token, then coalesce WORKFLOW_TURN (#5 before #6)
   const delRes = await client.query<{
     scheduled_seq: number | null;
     command_id: string | null;
@@ -542,7 +638,22 @@ export async function completeActivityTask(
   const task = delRes.rows[0];
   if (!task) return { ok: false, conflict: "FENCE_MISMATCH", wakeups: [] };
 
-  // 6. Append ACTIVITY_COMPLETED + coalesce WORKFLOW_TURN
+  const wakeups: WakeupHint[] = [];
+  const { enqueued } = await enqueueCoalescedWorkflowTurn(
+    client,
+    toTurnRunRef(run, req.traceContext ?? task.trace_context),
+  );
+  if (enqueued) {
+    wakeups.push({
+      tenantId: run.tenant_id,
+      queueName: run.queue_name,
+      queueMode: toQueueMode(run.is_shadow),
+      taskType: "WORKFLOW_TURN",
+      runId: run.id,
+    });
+  }
+
+  // 6. Append ACTIVITY_COMPLETED + advance last_seq
   const nextSeq = run.last_seq + 1;
   await appendWorkflowEvent(client, {
     runId: run.id,
@@ -566,28 +677,41 @@ export async function completeActivityTask(
     [run.id, nextSeq],
   );
 
-  const wakeups: WakeupHint[] = [];
-  if (run.status === "RUNNING" || run.status === "SUSPENDED") {
-    const { enqueued } = await enqueueCoalescedWorkflowTurn(client, {
-      id: run.id,
-      tenantId: run.tenant_id,
-      namespace: run.namespace,
-      queueName: run.queue_name,
-      isShadow: run.is_shadow,
-      traceContext: req.traceContext ?? task.trace_context,
-    });
-    if (enqueued) {
-      wakeups.push({
-        tenantId: run.tenant_id,
-        queueName: run.queue_name,
-        queueMode: run.is_shadow ? "shadow" : "live",
-        taskType: "WORKFLOW_TURN",
-        runId: run.id,
-      });
-    }
-  }
-
   return { ok: true, wakeups, runId: run.id, workflowName: run.workflow_name, lastSeq: nextSeq };
+}
+
+export interface DeadLetterTaskRowLike {
+  id: string;
+  tenant_id: string;
+  namespace: string;
+  queue_name: string;
+  queue_mode: QueueMode;
+  task_type: TaskType;
+  scheduled_seq: number | null;
+  command_id: string | null;
+  activity_name: string | null;
+  payload_json: unknown;
+  attempt: number;
+  max_attempts: number;
+  trace_context: TraceContext | null;
+}
+
+export function mapDeadLetterTaskInput(row: DeadLetterTaskRowLike) {
+  return {
+    id: row.id,
+    tenantId: row.tenant_id,
+    namespace: row.namespace,
+    queueName: row.queue_name,
+    queueMode: row.queue_mode,
+    taskType: row.task_type,
+    scheduledSeq: row.scheduled_seq,
+    commandId: row.command_id,
+    activityName: row.activity_name,
+    payloadJson: row.payload_json,
+    attempt: row.attempt,
+    maxAttempts: row.max_attempts,
+    traceContext: row.trace_context,
+  };
 }
 
 /**
@@ -597,28 +721,14 @@ export async function completeActivityTask(
 export async function archiveDeadLetterTask(
   client: pg.PoolClient,
   opts: {
-    task: {
-      id: string;
-      tenantId: string;
-      namespace: string;
-      queueName: string;
-      queueMode: QueueMode;
-      taskType: TaskType;
-      scheduledSeq: number | null;
-      commandId: string | null;
-      activityName: string | null;
-      payloadJson: unknown;
-      attempt: number;
-      maxAttempts: number;
-      traceContext: TraceContext | null;
-    };
+    task: ReturnType<typeof mapDeadLetterTaskInput>;
     run: {
       id: string;
       tenantId: string;
       namespace: string;
       queueName: string;
       isShadow: boolean;
-      status: string;
+      status: WorkflowRunStatus;
       lastSeq: number;
     };
     error: SerializedErrorEnvelope;
@@ -628,8 +738,17 @@ export async function archiveDeadLetterTask(
 ): Promise<{ nextSeq: number; wakeups: WakeupHint[] }> {
   const { task, run, error, failureReason } = opts;
   const wakeups: WakeupHint[] = [];
-  const isRunnable = run.status === "RUNNING" || run.status === "SUSPENDED";
+  const isRunnable = isRunnableStatus(run.status);
 
+  // If an exhausted WORKFLOW_TURN fails a runnable run, cancel open approvals (#2), timers (#3),
+  // and other queued tasks (#5) BEFORE deleting/archiving (#5) and appending WORKFLOW_FAILED (#6).
+  if (task.taskType === "WORKFLOW_TURN" && isRunnable) {
+    await cleanupOpenRunResources(client, run.id, `Workflow failed (${failureReason})`, {
+      skipTaskId: task.id,
+    });
+  }
+
+  // #5 task_queue + dead_letter_tasks
   await client.query("DELETE FROM chronograph.task_queue WHERE id = $1", [task.id]);
   await client.query(
     `INSERT INTO chronograph.dead_letter_tasks (
@@ -657,6 +776,28 @@ export async function archiveDeadLetterTask(
     ],
   );
 
+  // #5 coalesce WORKFLOW_TURN before #6 workflow_events
+  if (task.taskType === "ACTIVITY" && isRunnable) {
+    const { enqueued } = await enqueueCoalescedWorkflowTurn(client, {
+      id: run.id,
+      tenantId: run.tenantId,
+      namespace: run.namespace,
+      queueName: run.queueName,
+      isShadow: run.isShadow,
+      traceContext: task.traceContext,
+    });
+    if (enqueued) {
+      wakeups.push({
+        tenantId: run.tenantId,
+        queueName: run.queueName,
+        queueMode: toQueueMode(run.isShadow),
+        taskType: "WORKFLOW_TURN",
+        runId: run.id,
+      });
+    }
+  }
+
+  // #6 workflow_events
   const nextSeq = run.lastSeq + 1;
   if (task.taskType === "ACTIVITY") {
     await appendWorkflowEvent(client, {
@@ -669,6 +810,7 @@ export async function archiveDeadLetterTask(
       workerBuildId: opts.workerBuildId ?? null,
       payload: {
         activityName: task.activityName ?? "unknown",
+        attempt: task.attempt,
         error,
       },
       traceContext: task.traceContext,
@@ -677,26 +819,6 @@ export async function archiveDeadLetterTask(
       run.id,
       nextSeq,
     ]);
-    // Guard against restarting terminal or quarantined runs on late parallel activity failures
-    if (isRunnable) {
-      const { enqueued } = await enqueueCoalescedWorkflowTurn(client, {
-        id: run.id,
-        tenantId: run.tenantId,
-        namespace: run.namespace,
-        queueName: run.queueName,
-        isShadow: run.isShadow,
-        traceContext: task.traceContext,
-      });
-      if (enqueued) {
-        wakeups.push({
-          tenantId: run.tenantId,
-          queueName: run.queueName,
-          queueMode: run.isShadow ? "shadow" : "live",
-          taskType: "WORKFLOW_TURN",
-          runId: run.id,
-        });
-      }
-    }
   } else if (isRunnable) {
     await appendWorkflowEvent(client, {
       runId: run.id,
@@ -747,25 +869,8 @@ export async function completeWorkflowTurn(
   lastSeq?: number;
   wakeups: WakeupHint[];
 }> {
-  const taskMeta = await client.query<{
-    run_id: string;
-    namespace: string;
-    queue_name: string;
-    queue_mode: QueueMode;
-  }>(
-    "SELECT run_id, namespace, queue_name, queue_mode FROM chronograph.task_queue WHERE id = $1",
-    [taskId],
-  );
-  const meta = taskMeta.rows[0];
-  if (!meta) return { ok: false, conflict: "FENCE_MISMATCH", wakeups: [] };
-  if (
-    scope &&
-    (meta.namespace !== scope.namespace ||
-      meta.queue_mode !== scope.queueMode ||
-      !scope.allowedQueues.includes(meta.queue_name))
-  ) {
-    return { ok: false, conflict: "FORBIDDEN", wakeups: [] };
-  }
+  const checked = await lookupTaskScope(client, taskId, scope);
+  if (!checked.ok) return { ok: false, conflict: checked.conflict, wakeups: [] };
 
   // 1. Lock workflow_runs
   const runRes = await client.query<{
@@ -776,7 +881,7 @@ export async function completeWorkflowTurn(
     workflow_name: string;
     queue_name: string;
     is_shadow: boolean;
-    status: string;
+    status: WorkflowRunStatus;
     last_seq: number;
     has_pending_events: boolean;
     trace_context: TraceContext | null;
@@ -786,13 +891,13 @@ export async function completeWorkflowTurn(
      FROM chronograph.workflow_runs
      WHERE id = $1
      FOR UPDATE`,
-    [meta.run_id],
+    [checked.runId],
   );
   const run = runRes.rows[0];
   if (!run) return { ok: false, conflict: "FENCE_MISMATCH", wakeups: [] };
 
   // Never execute turns for terminal or quarantined runs; retire the stale turn if still present
-  if (run.status !== "RUNNING" && run.status !== "SUSPENDED") {
+  if (!isRunnableStatus(run.status)) {
     await client.query(
       `DELETE FROM chronograph.task_queue
        WHERE id = $1 AND run_id = $2 AND task_type = 'WORKFLOW_TURN' AND fence_token = $3`,
@@ -835,14 +940,14 @@ export async function completeWorkflowTurn(
   }
 
   const traceCtx = req.traceContext ?? turnPreview.trace_context ?? run.trace_context;
-  const queueMode: QueueMode = run.is_shadow ? "shadow" : "live";
+  const queueMode: QueueMode = toQueueMode(run.is_shadow);
   const wakeups: WakeupHint[] = [];
 
-  const requiresStrictSeq =
+  const isTerminalOutcome =
     req.outcome === "COMPLETE" ||
     req.outcome === "FAIL" ||
-    req.outcome === "CONTINUE_AS_NEW" ||
-    req.hasRaceResolution;
+    req.outcome === "CONTINUE_AS_NEW";
+  const requiresStrictSeq = isTerminalOutcome || req.hasRaceResolution;
 
   // Fast paths that touch only #5 (task_queue) + #1 (workflow_runs): STALE_HISTORY & QUARANTINE
   if (requiresStrictSeq && (run.last_seq !== req.expectedLastSeq || unconsumedSignals > 0)) {
@@ -931,6 +1036,14 @@ export async function completeWorkflowTurn(
     );
     approvalIdBySeq.set(cmdSeq, approvalInsert.rows[0]!.id);
   }
+  if (isTerminalOutcome) {
+    await client.query(
+      `UPDATE chronograph.approval_requests
+       SET status = 'EXPIRED', decided_at = now(), decision_reason = $2
+       WHERE run_id = $1 AND status = 'PENDING'`,
+      [run.id, `Run ended (${req.outcome})`],
+    );
+  }
 
   // #3 timers
   for (const { cmd, seq: cmdSeq } of planned) {
@@ -972,6 +1085,14 @@ export async function completeWorkflowTurn(
       );
     }
   }
+  if (isTerminalOutcome) {
+    await client.query(
+      `UPDATE chronograph.timers
+       SET canceled_at = now()
+       WHERE run_id = $1 AND fired_at IS NULL AND canceled_at IS NULL`,
+      [run.id],
+    );
+  }
 
   // #5 task_queue: authoritative fenced delete of leased WORKFLOW_TURN
   const delRes = await client.query<{ id: string; lease_owner: string | null }>(
@@ -992,7 +1113,7 @@ export async function completeWorkflowTurn(
   }
   await client.query("RELEASE SAVEPOINT sp_turn_commit");
 
-  // #5 task_queue: command activity schedules & cancellations
+  // #5 task_queue: command activity schedules, cancellations, terminal cleanup, and turn coalescing (ALL before #6)
   for (const { cmd, seq: cmdSeq } of planned) {
     if (cmd.type === "CANCEL_ACTIVITY") {
       await client.query(
@@ -1025,7 +1146,7 @@ export async function completeWorkflowTurn(
           cmd.activityName,
           JSON.stringify(cmd.input),
           cmd.maxAttempts,
-          cmd.timeoutMs,
+          cmd.timeoutMs ?? null,
           traceCtx ? JSON.stringify(traceCtx) : null,
         ],
       );
@@ -1037,6 +1158,90 @@ export async function completeWorkflowTurn(
         runId: run.id,
       });
     }
+  }
+
+  if (isTerminalOutcome) {
+    await client.query(
+      `DELETE FROM chronograph.task_queue
+       WHERE run_id = $1 AND status = 'PENDING'`,
+      [run.id],
+    );
+    await client.query(
+      `UPDATE chronograph.task_queue
+       SET cancel_requested = true
+       WHERE run_id = $1 AND status = 'LEASED'`,
+      [run.id],
+    );
+  }
+
+  let nextRunId: string | undefined;
+  const nextInputForContinue =
+    req.outcome === "CONTINUE_AS_NEW"
+      ? (req.nextInput ?? { v: 1, encoding: "superjson" as const, data: null })
+      : undefined;
+
+  if (req.outcome === "CONTINUE_AS_NEW" && nextInputForContinue) {
+    // Transition current run out of active unique constraint before creating successor run + its #5 task_queue row
+    await client.query(
+      `UPDATE chronograph.workflow_runs
+       SET status = 'CONTINUED_AS_NEW',
+           has_pending_events = false,
+           updated_at = now(),
+           completed_at = now()
+       WHERE id = $1`,
+      [run.id],
+    );
+
+    const newRunRes = await client.query<{ id: string }>(
+      `INSERT INTO chronograph.workflow_runs (
+         workflow_id, tenant_id, namespace, workflow_name, queue_name,
+         status, is_shadow, continued_from_run_id, last_seq, input_json, trace_context
+       ) VALUES ($1, $2, $3, $4, $5, 'RUNNING', $6, $7, 1, $8::jsonb, $9::jsonb)
+       RETURNING id`,
+      [
+        run.workflow_id,
+        run.tenant_id,
+        run.namespace,
+        run.workflow_name,
+        run.queue_name,
+        run.is_shadow,
+        run.id,
+        JSON.stringify(nextInputForContinue),
+        traceCtx ? JSON.stringify(traceCtx) : null,
+      ],
+    );
+    nextRunId = newRunRes.rows[0]!.id;
+
+    await client.query(
+      `INSERT INTO chronograph.run_fork_segments (run_id, ordinal, tenant_id, source_run_id, from_seq, to_seq)
+       VALUES ($1, 0, $2, $1, 1, $3)`,
+      [nextRunId, run.tenant_id, MAX_OPEN_SEQ],
+    );
+
+    await enqueueCoalescedWorkflowTurn(client, {
+      id: nextRunId,
+      tenantId: run.tenant_id,
+      namespace: run.namespace,
+      queueName: run.queue_name,
+      isShadow: run.is_shadow,
+      traceContext: traceCtx,
+    });
+    wakeups.push({
+      tenantId: run.tenant_id,
+      queueName: run.queue_name,
+      queueMode,
+      taskType: "WORKFLOW_TURN",
+      runId: nextRunId,
+    });
+  } else if (req.outcome === "SUSPEND" && (run.has_pending_events || unconsumedSignals > 0)) {
+    await enqueueCoalescedWorkflowTurn(client, toTurnRunRef(run, traceCtx));
+    wakeups.push({
+      tenantId: run.tenant_id,
+      queueName: run.queue_name,
+      queueMode,
+      taskType: "WORKFLOW_TURN",
+      runId: run.id,
+    });
   }
 
   // #6 workflow_events
@@ -1075,7 +1280,7 @@ export async function completeWorkflowTurn(
             queueName: cmd.queueName ?? run.queue_name,
             input: cmd.input,
             maxAttempts: cmd.maxAttempts,
-            timeoutMs: cmd.timeoutMs,
+            ...(cmd.timeoutMs !== undefined ? { timeoutMs: cmd.timeoutMs } : {}),
           },
           { commandId: cmd.commandId },
         );
@@ -1149,8 +1354,6 @@ export async function completeWorkflowTurn(
     }
   }
 
-  let nextRunId: string | undefined;
-
   if (req.outcome === "COMPLETE") {
     await appendAt(++seq, "WORKFLOW_COMPLETED", {
       output: req.output ?? { v: 1, encoding: "superjson", data: null },
@@ -1181,44 +1384,7 @@ export async function completeWorkflowTurn(
        WHERE id = $1`,
       [run.id, seq, JSON.stringify(req.error ?? null)],
     );
-  } else if (req.outcome === "CONTINUE_AS_NEW") {
-    const nextInput = req.nextInput ?? { v: 1, encoding: "superjson", data: null };
-    await client.query(
-      `UPDATE chronograph.workflow_runs
-       SET status = 'CONTINUED_AS_NEW',
-           has_pending_events = false,
-           updated_at = now(),
-           completed_at = now()
-       WHERE id = $1`,
-      [run.id],
-    );
-
-    const newRunRes = await client.query<{ id: string }>(
-      `INSERT INTO chronograph.workflow_runs (
-         workflow_id, tenant_id, namespace, workflow_name, queue_name,
-         status, is_shadow, continued_from_run_id, last_seq, input_json, trace_context
-       ) VALUES ($1, $2, $3, $4, $5, 'RUNNING', $6, $7, 1, $8::jsonb, $9::jsonb)
-       RETURNING id`,
-      [
-        run.workflow_id,
-        run.tenant_id,
-        run.namespace,
-        run.workflow_name,
-        run.queue_name,
-        run.is_shadow,
-        run.id,
-        JSON.stringify(nextInput),
-        traceCtx ? JSON.stringify(traceCtx) : null,
-      ],
-    );
-    nextRunId = newRunRes.rows[0]!.id;
-
-    await client.query(
-      `INSERT INTO chronograph.run_fork_segments (run_id, ordinal, tenant_id, source_run_id, from_seq, to_seq)
-       VALUES ($1, 0, $2, $1, 1, 2147483647)`,
-      [nextRunId, run.tenant_id],
-    );
-
+  } else if (req.outcome === "CONTINUE_AS_NEW" && nextRunId && nextInputForContinue) {
     await appendWorkflowEvent(client, {
       runId: nextRunId,
       seq: 1,
@@ -1229,12 +1395,15 @@ export async function completeWorkflowTurn(
         workflowName: run.workflow_name,
         workflowId: run.workflow_id,
         queueName: run.queue_name,
-        input: nextInput,
+        input: nextInputForContinue,
       },
       traceContext: traceCtx,
     });
 
-    await appendAt(++seq, "WORKFLOW_CONTINUED_AS_NEW", { nextRunId, nextInput });
+    await appendAt(++seq, "WORKFLOW_CONTINUED_AS_NEW", {
+      nextRunId,
+      nextInput: nextInputForContinue,
+    });
     await appendAt(++seq, "WORKFLOW_TURN_COMPLETED", { commandCount: req.commands.length });
 
     await client.query(
@@ -1244,28 +1413,6 @@ export async function completeWorkflowTurn(
        WHERE id = $1`,
       [run.id, seq, nextRunId],
     );
-
-    await client.query(
-      `INSERT INTO chronograph.task_queue (
-         tenant_id, namespace, queue_name, queue_mode, task_type,
-         run_id, payload_json, status, trace_context
-       ) VALUES ($1, $2, $3, $4, 'WORKFLOW_TURN', $5, '{}'::jsonb, 'PENDING', $6::jsonb)`,
-      [
-        run.tenant_id,
-        run.namespace,
-        run.queue_name,
-        queueMode,
-        nextRunId,
-        traceCtx ? JSON.stringify(traceCtx) : null,
-      ],
-    );
-    wakeups.push({
-      tenantId: run.tenant_id,
-      queueName: run.queue_name,
-      queueMode,
-      taskType: "WORKFLOW_TURN",
-      runId: nextRunId,
-    });
   } else {
     // SUSPEND (non-terminal)
     await appendAt(++seq, "WORKFLOW_TURN_COMPLETED", { commandCount: req.commands.length });
@@ -1282,24 +1429,6 @@ export async function completeWorkflowTurn(
            WHERE id = $1`,
       statusChanged ? [run.id, nextStatus, seq] : [run.id, seq],
     );
-
-    if (run.has_pending_events || unconsumedSignals > 0) {
-      await enqueueCoalescedWorkflowTurn(client, {
-        id: run.id,
-        tenantId: run.tenant_id,
-        namespace: run.namespace,
-        queueName: run.queue_name,
-        isShadow: run.is_shadow,
-        traceContext: traceCtx,
-      });
-      wakeups.push({
-        tenantId: run.tenant_id,
-        queueName: run.queue_name,
-        queueMode,
-        taskType: "WORKFLOW_TURN",
-        runId: run.id,
-      });
-    }
   }
 
   return {
@@ -1332,25 +1461,12 @@ export async function failTask(
   runId?: string;
   lastSeq?: number;
   wakeups: WakeupHint[];
+  retryAfterMs?: number;
+  retryWakeup?: WakeupHint;
 }> {
-  const taskMeta = await client.query<{
-    run_id: string;
-    namespace: string;
-    queue_name: string;
-    queue_mode: QueueMode;
-  }>(
-    "SELECT run_id, namespace, queue_name, queue_mode FROM chronograph.task_queue WHERE id = $1",
-    [taskId],
-  );
-  const meta = taskMeta.rows[0];
-  if (!meta) return { ok: false, conflict: "FENCE_MISMATCH", deadLettered: false, wakeups: [] };
-  if (
-    scope &&
-    (meta.namespace !== scope.namespace ||
-      meta.queue_mode !== scope.queueMode ||
-      !scope.allowedQueues.includes(meta.queue_name))
-  ) {
-    return { ok: false, conflict: "FORBIDDEN", deadLettered: false, wakeups: [] };
+  const checked = await lookupTaskScope(client, taskId, scope);
+  if (!checked.ok) {
+    return { ok: false, conflict: checked.conflict, deadLettered: false, wakeups: [] };
   }
 
   // 1. Lock workflow_runs
@@ -1361,35 +1477,20 @@ export async function failTask(
     workflow_name: string;
     queue_name: string;
     is_shadow: boolean;
-    status: string;
+    status: WorkflowRunStatus;
     last_seq: number;
   }>(
     `SELECT id, tenant_id, namespace, workflow_name, queue_name, is_shadow, status, last_seq
      FROM chronograph.workflow_runs
      WHERE id = $1
      FOR UPDATE`,
-    [meta.run_id],
+    [checked.runId],
   );
   const run = runRes.rows[0];
   if (!run) return { ok: false, conflict: "FENCE_MISMATCH", deadLettered: false, wakeups: [] };
 
   // 5. Lock task_queue row guarded by fence_token
-  const taskRes = await client.query<{
-    id: string;
-    tenant_id: string;
-    namespace: string;
-    queue_name: string;
-    queue_mode: QueueMode;
-    task_type: TaskType;
-    scheduled_seq: number | null;
-    command_id: string | null;
-    activity_name: string | null;
-    payload_json: unknown;
-    cancel_requested: boolean;
-    attempt: number;
-    max_attempts: number;
-    trace_context: TraceContext | null;
-  }>(
+  const taskRes = await client.query<DeadLetterTaskRowLike & { cancel_requested: boolean }>(
     `SELECT id, tenant_id, namespace, queue_name, queue_mode, task_type,
             scheduled_seq, command_id, activity_name, payload_json,
             cancel_requested, attempt, max_attempts, trace_context
@@ -1401,7 +1502,7 @@ export async function failTask(
   const task = taskRes.rows[0];
   if (!task) return { ok: false, conflict: "FENCE_MISMATCH", deadLettered: false, wakeups: [] };
 
-  const isRunnable = run.status === "RUNNING" || run.status === "SUSPENDED";
+  const isRunnable = isRunnableStatus(run.status);
   // Retire canceled tasks or tasks belonging to non-runnable runs cleanly without retrying or restarting
   if (task.cancel_requested || !isRunnable) {
     await client.query("DELETE FROM chronograph.task_queue WHERE id = $1", [task.id]);
@@ -1436,25 +1537,19 @@ export async function failTask(
       workflowName: run.workflow_name,
       runId: run.id,
       wakeups: [],
+      retryAfterMs: backoffMs,
+      retryWakeup: {
+        tenantId: task.tenant_id,
+        queueName: task.queue_name,
+        queueMode: task.queue_mode,
+        taskType: task.task_type,
+        runId: run.id,
+      },
     };
   }
 
   const archived = await archiveDeadLetterTask(client, {
-    task: {
-      id: task.id,
-      tenantId: task.tenant_id,
-      namespace: task.namespace,
-      queueName: task.queue_name,
-      queueMode: task.queue_mode,
-      taskType: task.task_type,
-      scheduledSeq: task.scheduled_seq,
-      commandId: task.command_id,
-      activityName: task.activity_name,
-      payloadJson: task.payload_json,
-      attempt: task.attempt,
-      maxAttempts: task.max_attempts,
-      traceContext: task.trace_context,
-    },
+    task: mapDeadLetterTaskInput(task),
     run: {
       id: run.id,
       tenantId: run.tenant_id,

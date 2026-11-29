@@ -3,7 +3,10 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "files": ["dist", "migrations"],
+  "files": [
+    "dist",
+    "migrations"
+  ],
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -16,6 +19,7 @@
   },
   "dependencies": {
     "@chronograph/protocol": "workspace:*",
+    "kysely": "^0.29.10",
     "pg": "^8.14.1"
   },
   "devDependencies": {

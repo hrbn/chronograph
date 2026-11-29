@@ -72,9 +72,9 @@ export type WorkflowEvent =
   | BaseWorkflowEvent<"WORKFLOW_STARTED", { workflowName: string; workflowId: string; queueName: string; input: EncodedPayload }>
   | BaseWorkflowEvent<"WORKFLOW_TURN_STARTED", { turnTaskId: string; workerId: string }>
   | BaseWorkflowEvent<"WORKFLOW_TURN_COMPLETED", { commandCount: number }>
-  | BaseWorkflowEvent<"ACTIVITY_SCHEDULED", { activityName: string; queueName: string; input: EncodedPayload; maxAttempts: number; timeoutMs: number }>
+  | BaseWorkflowEvent<"ACTIVITY_SCHEDULED", { activityName: string; queueName: string; input: EncodedPayload; maxAttempts: number; timeoutMs?: number | undefined }>
   | BaseWorkflowEvent<"ACTIVITY_COMPLETED", { activityName: string; output: EncodedPayload; overrideMeta?: OverrideMeta }>
-  | BaseWorkflowEvent<"ACTIVITY_FAILED", { activityName: string; error: SerializedErrorEnvelope }>
+  | BaseWorkflowEvent<"ACTIVITY_FAILED", { activityName: string; attempt?: number; error: SerializedErrorEnvelope }>
   | BaseWorkflowEvent<"ACTIVITY_CANCEL_REQUESTED", { activityName: string; reason: string }>
   | BaseWorkflowEvent<"TIMER_STARTED", { timerKey: string; kind: TimerKind; fireAt: string }>
   | BaseWorkflowEvent<"TIMER_FIRED", { timerKey: string; kind: TimerKind; firedAt: string }>
@@ -137,4 +137,52 @@ export const UUID_REGEX =
 
 export function isUuid(value: string): boolean {
   return UUID_REGEX.test(value);
+}
+
+export const MAX_OPEN_SEQ = 2_147_483_647;
+export const UNKNOWN_SEQ = 0;
+
+export type StartRunOutcome =
+  | "CREATED"
+  | "IDEMPOTENT_REPLAY"
+  | "ACTIVE_CONFLICT"
+  | "RETRYABLE_CONFLICT";
+
+export const CLEAN_FORK_BOUNDARY_EVENTS: ReadonlySet<WorkflowEventType> = new Set<WorkflowEventType>([
+  "WORKFLOW_STARTED",
+  "WORKFLOW_TURN_COMPLETED",
+  "ACTIVITY_COMPLETED",
+  "TIMER_FIRED",
+  "SIGNAL_RECEIVED",
+  "APPROVAL_RESOLVED",
+]);
+
+export const OPENING_COMMAND_EVENTS: ReadonlySet<WorkflowEventType> = new Set<WorkflowEventType>([
+  "ACTIVITY_SCHEDULED",
+  "TIMER_STARTED",
+  "APPROVAL_REQUESTED",
+]);
+
+export const CLOSING_COMMAND_EVENTS: ReadonlySet<WorkflowEventType> = new Set<WorkflowEventType>([
+  "ACTIVITY_COMPLETED",
+  "ACTIVITY_FAILED",
+  "ACTIVITY_CANCEL_REQUESTED",
+  "TIMER_FIRED",
+  "TIMER_CANCELED",
+  "SIGNAL_TIMED_OUT",
+  "APPROVAL_RESOLVED",
+  "APPROVAL_EXPIRED",
+]);
+
+export function findOpenCommandsAtPrefix(events: readonly WorkflowEvent[]): string[] {
+  const open = new Set<string>();
+  for (const event of events) {
+    if (!event.commandId) continue;
+    if (OPENING_COMMAND_EVENTS.has(event.eventType)) {
+      open.add(event.commandId);
+    } else if (CLOSING_COMMAND_EVENTS.has(event.eventType)) {
+      open.delete(event.commandId);
+    }
+  }
+  return [...open];
 }

@@ -56,6 +56,8 @@ export interface JwtIssuerConfig {
   activeKid?: string;
   previousPublicKeyPem?: string;
   previousKid?: string;
+  /** When false (default in production/OIDC mode), a missing activePrivateKeyPem leaves isReady()=false instead of minting per-replica ephemeral keys. */
+  allowEphemeralKey?: boolean;
 }
 
 export interface WorkerJwtIssuer {
@@ -78,26 +80,30 @@ export interface WorkerJwtIssuer {
 
 export async function createWorkerJwtIssuer(cfg: JwtIssuerConfig = {}): Promise<WorkerJwtIssuer> {
   const activeKid = cfg.activeKid ?? "ed25519-active-1";
+  const allowEphemeralKey = cfg.allowEphemeralKey ?? true;
   type JoseKey = Awaited<ReturnType<typeof importPKCS8>>;
-  let activePrivateKey: JoseKey;
-  let activePublicKey: JoseKey;
+  let activePrivateKey: JoseKey | null = null;
+  let activePublicKey: JoseKey | null = null;
 
   if (cfg.activePrivateKeyPem) {
     const pem = normalizePem(cfg.activePrivateKeyPem);
     activePrivateKey = await importPKCS8(pem, "EdDSA", { extractable: true });
     const pubPem = createPublicKey(pem).export({ type: "spki", format: "pem" }).toString();
     activePublicKey = await importSPKI(pubPem, "EdDSA", { extractable: true });
-  } else {
+  } else if (allowEphemeralKey) {
     const pair = await generateKeyPair("EdDSA", { crv: "Ed25519", extractable: true });
     activePrivateKey = pair.privateKey;
     activePublicKey = pair.publicKey;
   }
 
   const verifyKeys = new Map<string, JoseKey>();
-  verifyKeys.set(activeKid, activePublicKey);
+  const jwks: JWK[] = [];
 
-  const activeJwk = await exportJWK(activePublicKey);
-  const jwks: JWK[] = [{ ...activeJwk, kid: activeKid, use: "sig", alg: "EdDSA" }];
+  if (activePublicKey) {
+    verifyKeys.set(activeKid, activePublicKey);
+    const activeJwk = await exportJWK(activePublicKey);
+    jwks.push({ ...activeJwk, kid: activeKid, use: "sig", alg: "EdDSA" });
+  }
 
   if (cfg.previousPublicKeyPem) {
     const prevKid = cfg.previousKid ?? "ed25519-prev-0";
@@ -111,10 +117,13 @@ export async function createWorkerJwtIssuer(cfg: JwtIssuerConfig = {}): Promise<
 
   return {
     activeKid,
-    isReady: () => true,
+    isReady: () => activePrivateKey !== null && activePublicKey !== null,
     getJwks: () => ({ keys: jwks }),
 
     async signWorkerToken(claims, ttlSeconds = 900) {
+      if (!activePrivateKey) {
+        throw new Error("Worker JWT issuer is not ready: CHRONOGRAPH_JWT_ACTIVE_KEY is not configured");
+      }
       const nowSec = Math.floor(Date.now() / 1000);
       const expSec = nowSec + ttlSeconds;
       const accessToken = await new SignJWT({
@@ -140,6 +149,7 @@ export async function createWorkerJwtIssuer(cfg: JwtIssuerConfig = {}): Promise<
     },
 
     async verifyWorkerToken(token) {
+      if (!activePublicKey && verifyKeys.size === 0) return null;
       try {
         const { payload } = await jwtVerify(
           token,
@@ -148,6 +158,9 @@ export async function createWorkerJwtIssuer(cfg: JwtIssuerConfig = {}): Promise<
             if (kid) {
               const matched = verifyKeys.get(kid);
               if (matched) return matched;
+            }
+            if (!activePublicKey) {
+              throw new Error("No active signing key configured");
             }
             return activePublicKey;
           },

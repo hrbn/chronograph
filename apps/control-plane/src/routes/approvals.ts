@@ -23,7 +23,12 @@ import {
   withLinkedSpan,
   type ChronographMetrics,
 } from "@chronograph/protocol/telemetry";
-import { ALL_READ_ROLES, enforcePrincipal, type PrincipalResolver } from "../plugins/csrf-rbac.js";
+import {
+  ALL_READ_ROLES,
+  enforcePrincipal,
+  type AuthenticatedPrincipal,
+  type PrincipalResolver,
+} from "../plugins/csrf-rbac.js";
 import type { WakeupBus } from "../services/wakeup.js";
 import type { WebAuthnService } from "../services/webauthn.js";
 
@@ -47,6 +52,23 @@ export interface ApprovalRoutesDeps {
 }
 
 export function registerApprovalRoutes(app: FastifyInstance, deps: ApprovalRoutesDeps): void {
+  const loadPendingAuthorizedApproval = async (
+    client: pg.PoolClient,
+    approvalId: string,
+    principal: AuthenticatedPrincipal,
+  ) => {
+    const approval = await getApprovalById(client, approvalId);
+    if (!approval) return { kind: "NOT_FOUND" as const };
+    if (approval.status !== "PENDING") {
+      return { kind: "NOT_PENDING" as const, status: approval.status };
+    }
+    const permitted =
+      principal.roles.includes(approval.requiredRole) || principal.roles.includes("tenant_admin");
+    if (!permitted) {
+      return { kind: "FORBIDDEN" as const, requiredRole: approval.requiredRole };
+    }
+    return { kind: "READY" as const, approval };
+  };
   // 1. Passkey registration options (any authenticated tenant member)
   app.post("/v1/auth/webauthn/register/options", async (req, reply) => {
     const principal = await enforcePrincipal(deps.resolvePrincipal, req, reply);
@@ -183,15 +205,9 @@ export function registerApprovalRoutes(app: FastifyInstance, deps: ApprovalRoute
     }
 
     const result = await withTenantTx(deps.apiPool, principal.tenantId, async (c) => {
-      const approval = await getApprovalById(c, req.params.id);
-      if (!approval) return { kind: "NOT_FOUND" as const };
-      if (approval.status !== "PENDING") return { kind: "NOT_PENDING" as const, status: approval.status };
-
-      const permitted =
-        principal.roles.includes(approval.requiredRole) || principal.roles.includes("tenant_admin");
-      if (!permitted) {
-        return { kind: "FORBIDDEN" as const, requiredRole: approval.requiredRole };
-      }
+      const checked = await loadPendingAuthorizedApproval(c, req.params.id, principal);
+      if (checked.kind !== "READY") return checked;
+      const { approval } = checked;
 
       const creds = await listUserWebAuthnCredentials(c, principal.userId);
       if (approval.requirePasskey && creds.length === 0) {
@@ -262,15 +278,9 @@ export function registerApprovalRoutes(app: FastifyInstance, deps: ApprovalRoute
 
     // Pre-fetch approval & user credentials; atomically consume challenge if Passkey is required
     const precheck = await withTenantTx(deps.apiPool, principal.tenantId, async (c) => {
-      const approval = await getApprovalById(c, req.params.id);
-      if (!approval) return { kind: "NOT_FOUND" as const };
-      if (approval.status !== "PENDING") return { kind: "NOT_PENDING" as const, status: approval.status };
-
-      const permitted =
-        principal.roles.includes(approval.requiredRole) || principal.roles.includes("tenant_admin");
-      if (!permitted) {
-        return { kind: "FORBIDDEN" as const, requiredRole: approval.requiredRole };
-      }
+      const checked = await loadPendingAuthorizedApproval(c, req.params.id, principal);
+      if (checked.kind !== "READY") return checked;
+      const { approval } = checked;
 
       if (!approval.requirePasskey) {
         return { kind: "NO_PASSKEY_NEEDED" as const, approval };
@@ -394,9 +404,11 @@ export function registerApprovalRoutes(app: FastifyInstance, deps: ApprovalRoute
       return reply.code(409).send({ error: `Approval could not be resolved (${resolveRes.conflict})` });
     }
 
-    deps.wakeupBus.publish(resolveRes.wakeups);
-    deps.wakeupBus.publishRunEvent(precheck.approval.runId, 0);
-    deps.wakeupBus.publishTenantRunUpdate(principal.tenantId, precheck.approval.runId);
+    deps.wakeupBus.notifyRunCommitted({
+      tenantId: principal.tenantId,
+      runId: precheck.approval.runId,
+      wakeups: resolveRes.wakeups,
+    });
 
     return {
       ok: true,

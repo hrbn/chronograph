@@ -173,10 +173,6 @@ export class ChronographWorker {
     }
   }
 
-  async processSingleTask(task: ClaimedTask): Promise<void> {
-    return this.dispatchTask(task);
-  }
-
   private async dispatchTask(task: ClaimedTask): Promise<void> {
     return withLinkedSpan(
       getTracer("chronograph-worker"),
@@ -197,6 +193,12 @@ export class ChronographWorker {
   }
 
   private async executeTaskInner(task: ClaimedTask): Promise<void> {
+    // Defensive client-side shadow/live isolation check for BOTH activities and workflow turns
+    if (task.queueMode !== this.queueMode) {
+      await this.transport.releaseTask(task.id, { fenceToken: task.fenceToken });
+      return;
+    }
+
     if (task.taskType === "ACTIVITY") {
       const activity = task.activityName ? this.activities.get(task.activityName) : undefined;
       if (!activity) {
@@ -255,76 +257,59 @@ export class ChronographWorker {
     );
 
     const traceContext = injectTraceContext();
-
-    if (result.kind === "QUARANTINE") {
-      await this.transport.completeTask(task.id, {
-        taskType: "WORKFLOW_TURN",
-        fenceToken: task.fenceToken,
-        expectedLastSeq: task.lastSeq,
-        workerBuildId: this.workerBuildId,
-        outcome: "QUARANTINE",
-        commands: [],
-        quarantineDiff: result.diff,
-        hasRaceResolution: false,
-        traceContext,
-      });
-      return;
-    }
-
-    if (result.kind === "COMPLETE") {
-      await this.transport.completeTask(task.id, {
-        taskType: "WORKFLOW_TURN",
-        fenceToken: task.fenceToken,
-        expectedLastSeq: task.lastSeq,
-        workerBuildId: this.workerBuildId,
-        outcome: "COMPLETE",
-        commands: result.commands,
-        output: this.codec.encode(result.output),
-        hasRaceResolution: result.hasRaceResolution,
-        traceContext,
-      });
-      return;
-    }
-
-    if (result.kind === "CONTINUE_AS_NEW") {
-      await this.transport.completeTask(task.id, {
-        taskType: "WORKFLOW_TURN",
-        fenceToken: task.fenceToken,
-        expectedLastSeq: task.lastSeq,
-        workerBuildId: this.workerBuildId,
-        outcome: "CONTINUE_AS_NEW",
-        commands: result.commands,
-        nextInput: this.codec.encode(result.nextInput),
-        hasRaceResolution: result.hasRaceResolution,
-        traceContext,
-      });
-      return;
-    }
-
-    if (result.kind === "FAIL") {
-      await this.transport.completeTask(task.id, {
-        taskType: "WORKFLOW_TURN",
-        fenceToken: task.fenceToken,
-        expectedLastSeq: task.lastSeq,
-        workerBuildId: this.workerBuildId,
-        outcome: "FAIL",
-        commands: result.commands,
-        error: result.error,
-        hasRaceResolution: result.hasRaceResolution,
-        traceContext,
-      });
-      return;
-    }
-
-    await this.transport.completeTask(task.id, {
-      taskType: "WORKFLOW_TURN",
+    const baseTurnComplete = {
+      taskType: "WORKFLOW_TURN" as const,
       fenceToken: task.fenceToken,
       expectedLastSeq: task.lastSeq,
       workerBuildId: this.workerBuildId,
-      outcome: "SUSPEND",
-      commands: result.commands,
-      hasRaceResolution: result.hasRaceResolution,
       traceContext,
-    });
+    };
+
+    switch (result.kind) {
+      case "QUARANTINE":
+        await this.transport.completeTask(task.id, {
+          ...baseTurnComplete,
+          outcome: "QUARANTINE",
+          commands: [],
+          quarantineDiff: result.diff,
+          hasRaceResolution: false,
+        });
+        return;
+      case "COMPLETE":
+        await this.transport.completeTask(task.id, {
+          ...baseTurnComplete,
+          outcome: "COMPLETE",
+          commands: result.commands,
+          output: this.codec.encode(result.output),
+          hasRaceResolution: result.hasRaceResolution,
+        });
+        return;
+      case "CONTINUE_AS_NEW":
+        await this.transport.completeTask(task.id, {
+          ...baseTurnComplete,
+          outcome: "CONTINUE_AS_NEW",
+          commands: result.commands,
+          nextInput: this.codec.encode(result.nextInput),
+          hasRaceResolution: result.hasRaceResolution,
+        });
+        return;
+      case "FAIL":
+        await this.transport.completeTask(task.id, {
+          ...baseTurnComplete,
+          outcome: "FAIL",
+          commands: result.commands,
+          error: result.error,
+          hasRaceResolution: result.hasRaceResolution,
+        });
+        return;
+      case "SUSPEND":
+        await this.transport.completeTask(task.id, {
+          ...baseTurnComplete,
+          outcome: "SUSPEND",
+          commands: result.commands,
+          hasRaceResolution: result.hasRaceResolution,
+        });
+        return;
+    }
   }
 }
