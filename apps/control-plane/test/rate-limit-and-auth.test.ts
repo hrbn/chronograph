@@ -1,7 +1,8 @@
 import Fastify from "fastify";
 import type pg from "pg";
 import { describe, expect, it, vi } from "vitest";
-import { z } from "zod";
+import { createChronographMetrics } from "@chronograph/protocol/telemetry";
+import { registerApprovalRoutes } from "../src/routes/approvals.js";
 import { registerSseRoutes } from "../src/routes/sse.js";
 import { hashWorkerSecret, verifyWorkerSecret } from "../src/services/jwt-issuer.js";
 import {
@@ -9,6 +10,7 @@ import {
   SlidingWindowRateLimiter,
 } from "../src/services/rate-limit.js";
 import type { WakeupBus } from "../src/services/wakeup.js";
+import type { WebAuthnService } from "../src/services/webauthn.js";
 
 describe("control-plane rate limiting & worker auth helpers", () => {
   it("caps per-key memory timestamps at max during 429 floods and preserves mixed-window keys", async () => {
@@ -46,6 +48,17 @@ describe("control-plane rate limiting & worker auth helpers", () => {
     });
     expect(res.current).toBe(1);
     expect(res.ttl).toBeLessThanOrEqual(5_000);
+
+    // Mixed-window eviction: when memory map hits capacity, each key is pruned using ITS OWN windowMs,
+    // not the incoming key's shorter windowMs.
+    const bounded = new SlidingWindowRateLimiter(undefined, 2);
+    expect((await bounded.increment("long-key", 60_000, 10)).current).toBe(1);
+    expect((await bounded.increment("short-key", 20, 10)).current).toBe(1);
+    await new Promise((r) => setTimeout(r, 35));
+    // Incoming 20ms key triggers eviction: "short-key" (20ms) is expired and evicted,
+    // while "long-key" (60_000ms, inserted earlier) MUST survive with its prior timestamp intact.
+    expect((await bounded.increment("trigger-key", 20, 10)).current).toBe(1);
+    expect((await bounded.increment("long-key", 60_000, 10)).current).toBe(2);
   });
 
   it("verifies worker secrets asynchronously without blocking the event loop", async () => {
@@ -55,13 +68,59 @@ describe("control-plane rate limiting & worker auth helpers", () => {
     expect(await verifyWorkerSecret("x", "invalid-format")).toBe(false);
   });
 
-  it("parses boolean query strings accurately via Zod v4 stringbool (regression for includeShadow=false)", () => {
-    const schema = z.object({ includeShadow: z.stringbool().default(false) });
-    expect(schema.parse({}).includeShadow).toBe(false);
-    expect(schema.parse({ includeShadow: "false" }).includeShadow).toBe(false);
-    expect(schema.parse({ includeShadow: "0" }).includeShadow).toBe(false);
-    expect(schema.parse({ includeShadow: "true" }).includeShadow).toBe(true);
-    expect(schema.parse({ includeShadow: "1" }).includeShadow).toBe(true);
+  it("excludes shadow approvals on GET /v1/approvals?includeShadow=false and includes them only when true", async () => {
+    const tenantId = "00000000-0000-4000-8000-000000000001";
+    const executedApprovalSqls: string[] = [];
+    const mockClient = {
+      query: vi.fn(async (sql: string) => {
+        if (sql.includes("FROM chronograph.approval_requests")) {
+          executedApprovalSqls.push(sql);
+        }
+        return { rows: [] };
+      }),
+      release: vi.fn(),
+    };
+    const mockPool = {
+      connect: vi.fn(async () => mockClient),
+    } as unknown as pg.Pool;
+
+    const app = Fastify();
+    registerApprovalRoutes(app, {
+      apiPool: mockPool,
+      wakeupBus: {} as WakeupBus,
+      metrics: createChronographMetrics(),
+      webauthn: {} as WebAuthnService,
+      resolvePrincipal: async () => ({
+        ok: true,
+        principal: {
+          userId: "00000000-0000-4000-8000-000000000010",
+          tenantId,
+          actorId: "u1",
+          email: "ops@demo.local",
+          roles: ["operator"],
+          authMethod: "session",
+        },
+      }),
+    });
+
+    try {
+      const resDefault = await app.inject({ method: "GET", url: "/v1/approvals" });
+      expect(resDefault.statusCode).toBe(200);
+      const resFalse = await app.inject({ method: "GET", url: "/v1/approvals?includeShadow=false" });
+      expect(resFalse.statusCode).toBe(200);
+      const resZero = await app.inject({ method: "GET", url: "/v1/approvals?includeShadow=0" });
+      expect(resZero.statusCode).toBe(200);
+      const resTrue = await app.inject({ method: "GET", url: "/v1/approvals?includeShadow=true" });
+      expect(resTrue.statusCode).toBe(200);
+
+      expect(executedApprovalSqls).toHaveLength(4);
+      expect(executedApprovalSqls[0]).toContain("is_shadow = false");
+      expect(executedApprovalSqls[1]).toContain("is_shadow = false");
+      expect(executedApprovalSqls[2]).toContain("is_shadow = false");
+      expect(executedApprovalSqls[3]).not.toContain("is_shadow = false");
+    } finally {
+      await app.close();
+    }
   });
 
   it("does not throw TDZ ReferenceError or leak timers when SSE wakeup fires mid-subscribe with closeOnTerminal=true", async () => {

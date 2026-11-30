@@ -21,7 +21,7 @@ Chronograph separates these two access paths intentionally:
    - Business applications sharing the same PostgreSQL 17 database receive `EXECUTE` privilege **only** on two `chronograph_system`-owned `SECURITY DEFINER` functions (`SET search_path = pg_catalog, chronograph`): `chronograph.start_run_v1` and `chronograph.signal_run_v1`.
    - `start_run_v1` traps both idempotency-key and active-`workflow_id` unique violations inside a PL/pgSQL `EXCEPTION WHEN unique_violation` subtransaction so callers never suffer `25P02` aborted transactions.
    - `signal_run_v1` inserts into lock-free `pending_signals` and attempts a non-blocking `WORKFLOW_TURN` insert without ever locking `workflow_runs` inside the caller's business transaction (backed by the scheduler's 250ms `SignalSweeper` safety net).
-   - Optional role-level tenant pinning (`ALTER ROLE ... SET app.allowed_tenant_id = '<uuid>'`) enforces tenant boundaries for per-tenant application DB roles.
+   - Optional role-level tenant pinning via the admin-managed `chronograph.db_role_tenants` table (checked against `SESSION_USER` inside `start_run_v1` / `signal_run_v1`) enforces tenant boundaries for per-tenant application DB roles.
 
 ## Consequences
 

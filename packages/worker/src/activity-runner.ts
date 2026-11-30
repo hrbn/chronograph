@@ -65,18 +65,23 @@ export async function executeActivityTask(opts: ExecuteActivityOptions): Promise
     return;
   }
 
+  let leaseLostOrCancelled = false;
+  let externalAborted = false;
+  let executionTimedOut = false;
+
   const controller = new AbortController();
-  const onExternalAbort = () => controller.abort(opts.externalAbortSignal?.reason);
+  const onExternalAbort = () => {
+    externalAborted = true;
+    controller.abort(opts.externalAbortSignal?.reason);
+  };
   if (opts.externalAbortSignal) {
     if (opts.externalAbortSignal.aborted) {
+      externalAborted = true;
       controller.abort(opts.externalAbortSignal.reason);
     } else {
       opts.externalAbortSignal.addEventListener("abort", onExternalAbort, { once: true });
     }
   }
-
-  let leaseLostOrCancelled = false;
-  let executionTimedOut = false;
 
   let lastHeartbeatAt = Date.now();
   const minHeartbeatGapMs = Math.max(250, Math.floor(opts.leaseDurationMs * 0.5));
@@ -195,8 +200,8 @@ export async function executeActivityTask(opts: ExecuteActivityOptions): Promise
       traceContext: injectTraceContext(),
     });
   } catch (err) {
-    if (leaseLostOrCancelled) {
-      // Lease was already lost or explicitly canceled; do not emit spurious fail
+    if (leaseLostOrCancelled || (externalAborted && !executionTimedOut)) {
+      // Lease was lost/canceled or worker drain timeout fired; let lease reaper handle cleanly without burning an attempt
       return;
     }
     const { envelope, retryable } = normalizeActivityError(err);

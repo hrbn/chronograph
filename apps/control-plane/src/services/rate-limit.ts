@@ -15,10 +15,12 @@ interface MemoryWindowEntry {
  */
 export class SlidingWindowRateLimiter {
   private readonly redis: RedisCoordinator | undefined;
+  private readonly maxMemoryKeys: number;
   private readonly memorySlidingWindows = new Map<string, MemoryWindowEntry>();
 
-  constructor(redis?: RedisCoordinator) {
+  constructor(redis?: RedisCoordinator, maxMemoryKeys = MAX_MEMORY_RATE_KEYS) {
     this.redis = redis;
+    this.maxMemoryKeys = Math.max(1, maxMemoryKeys);
   }
 
   async increment(
@@ -41,7 +43,7 @@ export class SlidingWindowRateLimiter {
     }
 
     if (
-      this.memorySlidingWindows.size >= MAX_MEMORY_RATE_KEYS &&
+      this.memorySlidingWindows.size >= this.maxMemoryKeys &&
       !this.memorySlidingWindows.has(key)
     ) {
       for (const [k, entry] of this.memorySlidingWindows.entries()) {
@@ -52,9 +54,9 @@ export class SlidingWindowRateLimiter {
         } else {
           this.memorySlidingWindows.set(k, { windowMs: entry.windowMs, timestamps: fresh });
         }
-        if (this.memorySlidingWindows.size < MAX_MEMORY_RATE_KEYS) break;
+        if (this.memorySlidingWindows.size < this.maxMemoryKeys) break;
       }
-      if (this.memorySlidingWindows.size >= MAX_MEMORY_RATE_KEYS) {
+      if (this.memorySlidingWindows.size >= this.maxMemoryKeys) {
         const oldestKey = this.memorySlidingWindows.keys().next().value;
         if (oldestKey !== undefined) this.memorySlidingWindows.delete(oldestKey);
       }

@@ -1477,5 +1477,181 @@ describe("@chronograph/core deterministic replay (fast-check)", () => {
     if (budgetRes.kind === "FAIL") {
       expect(budgetRes.error.message).toContain("command budget guard");
     }
+
+    // 5. Unbounded timeout-less waitForSignal loop also trips guardCommandBudget()
+    const runawaySignalWf = async (ctx: WorkflowContext) => {
+      for (let i = 0; i < 50; i++) {
+        void ctx.waitForSignal(`sig-${i}`);
+      }
+      return "never";
+    };
+    const sigBudgetRes = await replayWorkflowTurn({
+      workflowRun: runawaySignalWf,
+      input: {},
+      history: [],
+      workerBuildId: "v1",
+      maxMicrotaskTicks: 10,
+    });
+    expect(sigBudgetRes.kind).toBe("FAIL");
+    if (sigBudgetRes.kind === "FAIL") {
+      expect(sigBudgetRes.error.message).toContain("command budget guard");
+    }
+
+    // 6. Nested ctx.race: inner losing timer already canceled on recordedWinner replay MUST NOT be
+    //    re-emitted as a duplicate CANCEL_TIMER when the outer branch later loses on a live turn.
+    const nestedRaceWf = async (ctx: WorkflowContext) => {
+      const outer = await ctx.race({
+        innerBranch: async (c) => {
+          await c.race({
+            innerFast: (ic) => ic.sleep("i-fast", "1s"),
+            innerSlow: (ic) => ic.sleep("i-slow", "10s"),
+          });
+          await c.sleep("after-inner", "20s");
+          return "inner";
+        },
+        outerWin: async (c) => {
+          await c.sleep("o-win", "2s");
+          return "outer";
+        },
+      });
+      return outer.winner;
+    };
+
+    const nestedRaceHistory: WorkflowEvent[] = [
+      {
+        runId: "r-nested-race",
+        seq: 1,
+        tenantId: "t1",
+        eventType: "TIMER_STARTED",
+        commandId: "root/race:0/branch:innerBranch/race:0/branch:innerFast/sleep:0:i-fast",
+        scheduledSeq: null,
+        workerBuildId: "v1",
+        payload: { timerKey: "i-fast", kind: "SLEEP", fireAt: "2026-12-22T00:00:01.000Z" },
+        traceContext: null,
+        createdAt: "2026-12-22T00:00:00.000Z",
+      },
+      {
+        runId: "r-nested-race",
+        seq: 2,
+        tenantId: "t1",
+        eventType: "TIMER_STARTED",
+        commandId: "root/race:0/branch:innerBranch/race:0/branch:innerSlow/sleep:0:i-slow",
+        scheduledSeq: null,
+        workerBuildId: "v1",
+        payload: { timerKey: "i-slow", kind: "SLEEP", fireAt: "2026-12-22T00:00:10.000Z" },
+        traceContext: null,
+        createdAt: "2026-12-22T00:00:00.000Z",
+      },
+      {
+        runId: "r-nested-race",
+        seq: 3,
+        tenantId: "t1",
+        eventType: "TIMER_STARTED",
+        commandId: "root/race:0/branch:outerWin/sleep:0:o-win",
+        scheduledSeq: null,
+        workerBuildId: "v1",
+        payload: { timerKey: "o-win", kind: "SLEEP", fireAt: "2026-12-22T00:00:02.000Z" },
+        traceContext: null,
+        createdAt: "2026-12-22T00:00:00.000Z",
+      },
+      {
+        runId: "r-nested-race",
+        seq: 4,
+        tenantId: "t1",
+        eventType: "WORKFLOW_TURN_COMPLETED",
+        commandId: null,
+        scheduledSeq: null,
+        workerBuildId: "v1",
+        payload: { commandCount: 3 },
+        traceContext: null,
+        createdAt: "2026-12-22T00:00:00.000Z",
+      },
+      {
+        runId: "r-nested-race",
+        seq: 5,
+        tenantId: "t1",
+        eventType: "TIMER_FIRED",
+        commandId: "root/race:0/branch:innerBranch/race:0/branch:innerFast/sleep:0:i-fast",
+        scheduledSeq: 1,
+        workerBuildId: null,
+        payload: { timerKey: "i-fast", kind: "SLEEP", firedAt: "2026-12-22T00:00:01.000Z" },
+        traceContext: null,
+        createdAt: "2026-12-22T00:00:01.000Z",
+      },
+      {
+        runId: "r-nested-race",
+        seq: 6,
+        tenantId: "t1",
+        eventType: "RACE_RESOLVED",
+        commandId: "root/race:0/branch:innerBranch/race:0",
+        scheduledSeq: null,
+        workerBuildId: "v1",
+        payload: { raceId: "root/race:0/branch:innerBranch/race:0", winnerBranchKey: "innerFast" },
+        traceContext: null,
+        createdAt: "2026-12-22T00:00:01.000Z",
+      },
+      {
+        runId: "r-nested-race",
+        seq: 7,
+        tenantId: "t1",
+        eventType: "TIMER_CANCELED",
+        commandId: "root/race:0/branch:innerBranch/race:0/branch:innerSlow/sleep:0:i-slow",
+        scheduledSeq: 2,
+        workerBuildId: "v1",
+        payload: { timerKey: "i-slow", reason: "race_lost" },
+        traceContext: null,
+        createdAt: "2026-12-22T00:00:01.000Z",
+      },
+      {
+        runId: "r-nested-race",
+        seq: 8,
+        tenantId: "t1",
+        eventType: "TIMER_STARTED",
+        commandId: "root/race:0/branch:innerBranch/sleep:0:after-inner",
+        scheduledSeq: null,
+        workerBuildId: "v1",
+        payload: { timerKey: "after-inner", kind: "SLEEP", fireAt: "2026-12-22T00:00:21.000Z" },
+        traceContext: null,
+        createdAt: "2026-12-22T00:00:01.000Z",
+      },
+      {
+        runId: "r-nested-race",
+        seq: 9,
+        tenantId: "t1",
+        eventType: "WORKFLOW_TURN_COMPLETED",
+        commandId: null,
+        scheduledSeq: null,
+        workerBuildId: "v1",
+        payload: { commandCount: 3 },
+        traceContext: null,
+        createdAt: "2026-12-22T00:00:01.000Z",
+      },
+      {
+        runId: "r-nested-race",
+        seq: 10,
+        tenantId: "t1",
+        eventType: "TIMER_FIRED",
+        commandId: "root/race:0/branch:outerWin/sleep:0:o-win",
+        scheduledSeq: 3,
+        workerBuildId: null,
+        payload: { timerKey: "o-win", kind: "SLEEP", firedAt: "2026-12-22T00:00:02.000Z" },
+        traceContext: null,
+        createdAt: "2026-12-22T00:00:02.000Z",
+      },
+    ];
+    const nestedRaceRes = await replayWorkflowTurn({
+      workflowRun: nestedRaceWf,
+      input: {},
+      history: nestedRaceHistory,
+      workerBuildId: "v1",
+    });
+    expect(nestedRaceRes.kind).toBe("COMPLETE");
+    if (nestedRaceRes.kind === "COMPLETE") {
+      expect(nestedRaceRes.output).toBe("outerWin");
+      const canceledKeys = nestedRaceRes.commands
+        .filter((c) => c.type === "CANCEL_TIMER")
+        .map((c) => c.timerKey);
+      expect(canceledKeys).toEqual(["after-inner"]);
+    }
   });
 });

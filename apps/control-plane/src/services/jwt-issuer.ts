@@ -1,7 +1,5 @@
 import { createPublicKey, randomBytes, scrypt, scryptSync, timingSafeEqual } from "node:crypto";
 import { promisify } from "node:util";
-
-const scryptAsync = promisify(scrypt);
 import {
   exportJWK,
   generateKeyPair,
@@ -14,6 +12,8 @@ import {
 import { z } from "zod";
 import type { QueueMode } from "@chronograph/protocol";
 import type { WorkerPrincipal } from "../plugins/worker-auth.js";
+
+const scryptAsync = promisify(scrypt);
 
 const WORKER_JWT_ISSUER = "chronograph-control-plane";
 const WORKER_JWT_AUDIENCE = "chronograph-worker-rpc";

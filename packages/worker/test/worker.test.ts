@@ -537,5 +537,103 @@ describe("@chronograph/worker", () => {
         error: expect.objectContaining({ code: "PAYLOAD_TOO_LARGE" }),
       }),
     );
+
+    // Oversized CONTINUE_AS_NEW nextInput also completes deterministically as FAIL with PAYLOAD_TOO_LARGE
+    const oversizedCanWf = defineWorkflow({
+      name: "wf-oversized-can",
+      queue: "payments",
+      input: z.object({}),
+      async run(ctx) {
+        return ctx.continueAsNew({ blob: "y".repeat(300_000) });
+      },
+    });
+    let canClaimed = false;
+    const canTransport = makeMockTransport({
+      claimTasks: vi.fn(async (req) => {
+        if (canClaimed || req.taskType !== "WORKFLOW_TURN") {
+          await new Promise((r) => setTimeout(r, 40));
+          return { tasks: [] };
+        }
+        canClaimed = true;
+        return {
+          tasks: [
+            makeActivityTask({
+              id: "103",
+              runId: "run-can-big",
+              taskType: "WORKFLOW_TURN",
+              workflowName: "wf-oversized-can",
+            }),
+          ],
+        };
+      }),
+      getRunEvents: vi.fn(async (runId) => ({
+        events: [
+          {
+            runId,
+            seq: 1,
+            tenantId: "t1",
+            eventType: "WORKFLOW_STARTED",
+            commandId: null,
+            scheduledSeq: null,
+            workerBuildId: "v1",
+            payload: {
+              workflowName: "wf-oversized-can",
+              workflowId: "wf-can-1",
+              queueName: "payments",
+              input: defaultPayloadCodec.encode({}),
+            },
+            traceContext: null,
+            createdAt: "2026-12-22T00:00:00.000Z",
+          },
+        ],
+      })),
+    });
+    const canWorker = new ChronographWorker({
+      transport: canTransport,
+      queueName: "payments",
+      queueMode: "live",
+      workflows: [oversizedCanWf],
+      pollWaitMs: 50,
+      drainTimeoutMs: 1_000,
+    });
+    canWorker.start();
+    await new Promise((r) => setTimeout(r, 150));
+    await canWorker.stop();
+    expect(canTransport.completeTask).toHaveBeenCalledWith(
+      "103",
+      expect.objectContaining({
+        taskType: "WORKFLOW_TURN",
+        outcome: "FAIL",
+        error: expect.objectContaining({ code: "PAYLOAD_TOO_LARGE" }),
+      }),
+    );
+
+    // SIGTERM externalAbortSignal aborting an activity does not emit failTask or burn an attempt
+    const drainAbort = new AbortController();
+    const abortAwareAct = defineActivity({
+      name: "abort-aware",
+      input: z.object({}),
+      async run(ctx) {
+        return new Promise((_resolve, reject) => {
+          ctx.signal.addEventListener("abort", () => reject(new Error("AbortError: worker draining")), {
+            once: true,
+          });
+        });
+      },
+    });
+    const drainTransport = makeMockTransport();
+    const execPromise = executeActivityTask({
+      task: makeActivityTask({ activityName: "abort-aware", payload: defaultPayloadCodec.encode({}) }),
+      activity: abortAwareAct,
+      workerQueueMode: "live",
+      workerBuildId: "v1",
+      leaseDurationMs: 10_000,
+      transport: drainTransport,
+      externalAbortSignal: drainAbort.signal,
+    });
+    setTimeout(() => drainAbort.abort(new Error("SIGTERM drain timeout reached")), 20);
+    await execPromise;
+    expect(drainTransport.completeTask).not.toHaveBeenCalled();
+    expect(drainTransport.failTask).not.toHaveBeenCalled();
   });
 });
