@@ -4,7 +4,7 @@
 DO $$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'chronograph_migrator') THEN
-    CREATE ROLE chronograph_migrator LOGIN PASSWORD 'chronograph_migrator_dev';
+    CREATE ROLE chronograph_migrator NOLOGIN;
   END IF;
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'chronograph_api') THEN
     CREATE ROLE chronograph_api LOGIN NOBYPASSRLS PASSWORD 'chronograph_api_dev';

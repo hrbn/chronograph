@@ -119,19 +119,23 @@ export async function claimTaskBatch(
   const peekLimit = Math.max(params.limit * 4, 32);
 
   for (let attempt = 0; attempt < 3; attempt++) {
-    // Phase A: unlocked peek
+    // Phase A: unlocked peek joined against runnable workflow_runs so orphaned PENDING tasks
+    // on terminal or quarantined runs can never starve peekLimit slots at the head of the queue.
     const peekRes = await client.query<{ id: string; run_id: string }>(
-      `SELECT id, run_id
-       FROM chronograph.task_queue
-       WHERE tenant_id = $1
-         AND namespace = $2
-         AND queue_name = $3
-         AND queue_mode = $4
-         AND task_type = $5
-         AND status = 'PENDING'
-         AND cancel_requested = false
-         AND available_at <= now()
-       ORDER BY available_at ASC, id ASC
+      `SELECT t.id, t.run_id
+       FROM chronograph.task_queue t
+       JOIN chronograph.workflow_runs r
+         ON r.id = t.run_id
+       WHERE t.tenant_id = $1
+         AND t.namespace = $2
+         AND t.queue_name = $3
+         AND t.queue_mode = $4
+         AND t.task_type = $5
+         AND t.status = 'PENDING'
+         AND t.cancel_requested = false
+         AND t.available_at <= now()
+         AND r.status IN ('RUNNING', 'SUSPENDED')
+       ORDER BY t.available_at ASC, t.id ASC
        LIMIT $6`,
       [
         params.tenantId,
@@ -147,7 +151,8 @@ export async function claimTaskBatch(
     const candidateTaskIds = peekRes.rows.map((r) => r.id);
     const distinctRunIds = [...new Set(peekRes.rows.map((r) => r.run_id))].sort();
 
-    // 1. Lock workflow_runs FIRST in ascending ID order with SKIP LOCKED
+    // 1. Lock at most params.limit workflow_runs FIRST in ascending ID order with SKIP LOCKED
+    // (every distinct run in peekRes owns >= 1 candidate task, avoiding over-locking extra runs).
     const runsRes = await client.query<{
       id: string;
       workflow_id: string;
@@ -162,15 +167,16 @@ export async function claimTaskBatch(
        WHERE id = ANY($1::uuid[])
          AND status IN ('RUNNING', 'SUSPENDED')
        ORDER BY id ASC
-       FOR UPDATE SKIP LOCKED`,
-      [distinctRunIds],
+       FOR UPDATE SKIP LOCKED
+       LIMIT $2`,
+      [distinctRunIds, params.limit],
     );
     if (runsRes.rows.length === 0) continue;
 
     const runMap = new Map(runsRes.rows.map((r) => [r.id, r]));
     const lockedRunIds = [...runMap.keys()];
 
-    // 4. Lock pending_signals BEFORE task_queue for live WORKFLOW_TURN tasks
+    // 4. Lock pending_signals BEFORE task_queue in a single batched query for live WORKFLOW_TURN tasks
     const pendingSignalsByRun = new Map<
       string,
       Array<{
@@ -183,27 +189,42 @@ export async function claimTaskBatch(
     >();
 
     if (params.taskType === "WORKFLOW_TURN") {
-      for (const run of runsRes.rows) {
-        if (run.is_shadow) continue;
+      const liveRuns = runsRes.rows.filter((r) => !r.is_shadow);
+      if (liveRuns.length > 0) {
+        const runIdByKey = new Map<string, string>();
+        const namespaces: string[] = [];
+        const workflowIds: string[] = [];
+        for (const run of liveRuns) {
+          runIdByKey.set(`${run.namespace}\0${run.workflow_id}`, run.id);
+          namespaces.push(run.namespace);
+          workflowIds.push(run.workflow_id);
+        }
         const sigRes = await client.query<{
           id: string;
+          namespace: string;
+          workflow_id: string;
           signal_name: string;
           idempotency_key: string;
           payload_json: EncodedPayload;
           trace_context: TraceContext | null;
         }>(
-          `SELECT id, signal_name, idempotency_key, payload_json, trace_context
-           FROM chronograph.pending_signals
-           WHERE tenant_id = $1
-             AND namespace = $2
-             AND workflow_id = $3
-             AND consumed_at IS NULL
-           ORDER BY id ASC
-           FOR UPDATE`,
-          [params.tenantId, run.namespace, run.workflow_id],
+          `SELECT s.id, s.namespace, s.workflow_id, s.signal_name,
+                  s.idempotency_key, s.payload_json, s.trace_context
+           FROM chronograph.pending_signals s
+           JOIN unnest($2::text[], $3::text[]) AS k(ns, wf_id)
+             ON s.namespace = k.ns AND s.workflow_id = k.wf_id
+           WHERE s.tenant_id = $1
+             AND s.consumed_at IS NULL
+           ORDER BY s.id ASC
+           FOR UPDATE OF s`,
+          [params.tenantId, namespaces, workflowIds],
         );
-        if (sigRes.rows.length > 0) {
-          pendingSignalsByRun.set(run.id, sigRes.rows);
+        for (const sig of sigRes.rows) {
+          const runId = runIdByKey.get(`${sig.namespace}\0${sig.workflow_id}`);
+          if (!runId) continue;
+          const list = pendingSignalsByRun.get(runId);
+          if (list) list.push(sig);
+          else pendingSignalsByRun.set(runId, [sig]);
         }
       }
     }
@@ -398,26 +419,41 @@ export async function releaseTask(
   if (opts.scope) {
     params.push(opts.scope.namespace, opts.scope.allowedQueues, opts.scope.queueMode);
   }
-  const res = await client.query<{
+  const lockRes = await client.query<{
+    id: string;
     tenant_id: string;
     queue_name: string;
     queue_mode: QueueMode;
     task_type: TaskType;
     run_id: string;
+    cancel_requested: boolean;
   }>(
+    `SELECT id, tenant_id, queue_name, queue_mode, task_type, run_id, cancel_requested
+     FROM chronograph.task_queue
+     WHERE id = $1
+       AND fence_token = $2
+       AND status = 'LEASED'${scopeClause}
+     FOR UPDATE`,
+    params,
+  );
+  const row = lockRes.rows[0];
+  if (!row) return { released: false };
+
+  // Never transition a cancel_requested task back to PENDING (claimTaskBatch skips it forever).
+  if (row.cancel_requested) {
+    await client.query("DELETE FROM chronograph.task_queue WHERE id = $1", [row.id]);
+    return { released: true };
+  }
+
+  await client.query(
     `UPDATE chronograph.task_queue
      SET status = 'PENDING',
          lease_owner = NULL,
          leased_until = NULL,
          attempt = GREATEST(0, attempt - 1)
-     WHERE id = $1
-       AND fence_token = $2
-       AND status = 'LEASED'${scopeClause}
-     RETURNING tenant_id, queue_name, queue_mode, task_type, run_id`,
-    params,
+     WHERE id = $1`,
+    [row.id],
   );
-  const row = res.rows[0];
-  if (!row) return { released: false };
   return {
     released: true,
     wakeup: {

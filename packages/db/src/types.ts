@@ -5,6 +5,7 @@ import type {
   QuarantineDiff,
   QueueMode,
   TaskType,
+  TenantRole,
   TimerKind,
   TraceContext,
   WebAuthnReceipt,
@@ -30,7 +31,7 @@ export interface UsersTable {
 export interface TenantMembershipsTable {
   user_id: string;
   tenant_id: string;
-  role: string;
+  role: TenantRole;
 }
 
 export interface WebAuthnCredentialsTable {
@@ -161,7 +162,7 @@ export interface DeadLetterTasksTable {
   last_error: unknown | null;
   failure_reason: string;
   trace_context: TraceContext | null;
-  archived_at: ColumnType<Date, string | Date | undefined, never>;
+  failed_at: ColumnType<Date, string | Date | undefined, never>;
 }
 
 export interface TimersTable {
@@ -175,7 +176,6 @@ export interface TimersTable {
   fired_at: Date | null;
   canceled_at: Date | null;
   trace_context: TraceContext | null;
-  created_at: ColumnType<Date, string | Date | undefined, never>;
 }
 
 export interface PendingSignalsTable {
