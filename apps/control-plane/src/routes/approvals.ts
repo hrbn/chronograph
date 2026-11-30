@@ -39,7 +39,7 @@ const RegisterVerifyBodySchema = z.object({
 
 const ListApprovalsQuerySchema = z.object({
   status: z.enum(["PENDING", "APPROVED", "REJECTED", "EXPIRED"]).optional(),
-  includeShadow: z.coerce.boolean().default(false),
+  includeShadow: z.stringbool().default(false),
   limit: z.coerce.number().int().min(1).max(200).default(50),
 });
 
@@ -360,7 +360,6 @@ export function registerApprovalRoutes(app: FastifyInstance, deps: ApprovalRoute
         scheduledSeq: precheck.approval.scheduledSeq,
         decision: body.decision,
         payloadDigestHex: precheck.approval.payloadDigestHex,
-        actorId: principal.userId,
       });
       if (!verified.ok) {
         deps.metrics.authFailuresTotal.inc({ status: "401", error_class: "WEBAUTHN_ASSERTION_INVALID" });

@@ -14,7 +14,7 @@ export interface B5Report {
   deadLetterTasks: number;
   totalElapsedSeconds: number;
   leaseTtlSeconds: number;
-  maxRecoverySeconds: number;
+  maxRecoverySeconds: number | null;
   recoveryTargetSeconds: number;
   withinRecoverySlo: boolean;
 }
@@ -71,7 +71,10 @@ export async function runB5ChaosFailover(opts: {
 
   let killsInjected = 0;
   let lastKillAt = Date.now() - killIntervalSec * 1_000 + 1_500;
-  let pendingKillRecovery: { killedAtMs: number; killedOwner: string; affectedRunIds: string[] } | null = null;
+  let pendingKillRecovery: {
+    killedAtMs: number;
+    affectedTasks: Array<{ taskId: string; priorAttempt: number }>;
+  } | null = null;
   const recoveryTimesSec: number[] = [];
   const deadline = Date.now() + 120_000;
 
@@ -84,14 +87,20 @@ export async function runB5ChaosFailover(opts: {
     const completed = Number(counts.rows.find((r) => r.status === "COMPLETED")?.cnt ?? "0");
 
     if (pendingKillRecovery) {
-      const stillStuck = await opts.adminPool.query<{ cnt: string }>(
-        `SELECT count(*)::text AS cnt FROM chronograph.task_queue
-         WHERE run_id = ANY($1::uuid[])
-           AND status = 'LEASED'
-           AND lease_owner = $2`,
-        [pendingKillRecovery.affectedRunIds, pendingKillRecovery.killedOwner],
+      // Recovery finishes when every task leased by the killed worker has either been re-claimed
+      // on a higher attempt (attempt > priorAttempt) or finished (deleted from task_queue).
+      const remaining = await opts.adminPool.query<{ id: string; attempt: number; status: string }>(
+        `SELECT id, attempt, status
+         FROM chronograph.task_queue
+         WHERE id = ANY($1::bigint[])`,
+        [pendingKillRecovery.affectedTasks.map((t) => t.taskId)],
       );
-      if (Number(stillStuck.rows[0]?.cnt ?? "0") === 0) {
+      const byId = new Map(remaining.rows.map((r) => [r.id, r]));
+      const allRecovered = pendingKillRecovery.affectedTasks.every(({ taskId, priorAttempt }) => {
+        const cur = byId.get(taskId);
+        return !cur || (cur.status === "LEASED" && cur.attempt > priorAttempt);
+      });
+      if (allRecovered) {
         recoveryTimesSec.push((Date.now() - pendingKillRecovery.killedAtMs) / 1_000);
         pendingKillRecovery = null;
       }
@@ -106,10 +115,13 @@ export async function runB5ChaosFailover(opts: {
         );
         const target = listed.taskArns?.[0];
         if (target) {
-          const leasedByTarget = await opts.adminPool.query<{ run_id: string }>(
-            `SELECT DISTINCT run_id FROM chronograph.task_queue
-             WHERE run_id = ANY($1::uuid[]) AND status = 'LEASED' AND lease_owner = $2`,
-            [runIds, target],
+          const targetShortId = target.split("/").pop() ?? target;
+          const leasedByTarget = await opts.adminPool.query<{ id: string; attempt: number }>(
+            `SELECT id, attempt FROM chronograph.task_queue
+             WHERE run_id = ANY($1::uuid[])
+               AND status = 'LEASED'
+               AND (lease_owner = $2 OR lease_owner LIKE '%' || $3)`,
+            [runIds, target, targetShortId],
           );
           await ecs.send(
             new StopTaskCommand({ cluster, task: target, reason: "B5 Chaos Failover Benchmark" }),
@@ -119,11 +131,13 @@ export async function runB5ChaosFailover(opts: {
           if (leasedByTarget.rows.length > 0) {
             pendingKillRecovery = {
               killedAtMs: lastKillAt,
-              killedOwner: target,
-              affectedRunIds: leasedByTarget.rows.map((r) => r.run_id),
+              affectedTasks: leasedByTarget.rows.map((r) => ({
+                taskId: r.id,
+                priorAttempt: r.attempt,
+              })),
             };
           }
-          console.log(`    [B5] Killed ECS worker task #${killsInjected} (${target.split("/").pop()}) | completed=${completed}/${workflowCount}`);
+          console.log(`    [B5] Killed ECS worker task #${killsInjected} (${targetShortId}) | completed=${completed}/${workflowCount}`);
         }
       } catch {
         // Retry on next tick if Floci ECS is reconciling replacement
@@ -163,7 +177,7 @@ export async function runB5ChaosFailover(opts: {
   const leaseTtlSeconds = Number(process.env.CHRONOGRAPH_LEASE_DURATION_MS ?? "5000") / 1_000;
   const recoveryTargetSeconds = leaseTtlSeconds + 2;
   const maxRecoverySeconds =
-    recoveryTimesSec.length > 0 ? Number(Math.max(...recoveryTimesSec).toFixed(2)) : 0;
+    recoveryTimesSec.length > 0 ? Number(Math.max(...recoveryTimesSec).toFixed(2)) : null;
 
   const report: B5Report = {
     suite: "B5",
@@ -177,10 +191,11 @@ export async function runB5ChaosFailover(opts: {
     leaseTtlSeconds,
     maxRecoverySeconds,
     recoveryTargetSeconds,
-    withinRecoverySlo: maxRecoverySeconds <= recoveryTargetSeconds,
+    withinRecoverySlo:
+      maxRecoverySeconds !== null && maxRecoverySeconds <= recoveryTargetSeconds,
   };
   console.log(
-    `  [B5] Completed ${report.workflowsCompleted}/${report.workflowsLaunched} in ${report.totalElapsedSeconds}s across ${report.killsInjected} ECS kills (maxRecovery=${report.maxRecoverySeconds}s <= ${report.recoveryTargetSeconds}s, dups=${report.duplicateEventSequences}, dlq=${report.deadLetterTasks})`,
+    `  [B5] Completed ${report.workflowsCompleted}/${report.workflowsLaunched} in ${report.totalElapsedSeconds}s across ${report.killsInjected} ECS kills (maxRecovery=${report.maxRecoverySeconds ?? "unmeasured"}s <= ${report.recoveryTargetSeconds}s, dups=${report.duplicateEventSequences}, dlq=${report.deadLetterTasks})`,
   );
   return report;
 }

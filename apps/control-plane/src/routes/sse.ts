@@ -23,6 +23,7 @@ export interface SseRoutesDeps {
 export function registerSseRoutes(app: FastifyInstance, deps: SseRoutesDeps): void {
   const heartbeatMs = deps.heartbeatIntervalMs ?? 15_000;
   const fallbackPollMs = deps.degradedPollIntervalMs ?? 1_000;
+  const tenantFallbackPollMs = deps.degradedPollIntervalMs ?? 3_000;
 
   // Tenant-wide Run Explorer live SSE notifications
   app.get("/v1/runs/stream", async (req, reply) => {
@@ -38,43 +39,58 @@ export function registerSseRoutes(app: FastifyInstance, deps: SseRoutesDeps): vo
     });
 
     let closed = false;
+    let unsub: (() => void) | null = null;
+    let hbTimer: ReturnType<typeof setInterval> | null = null;
+    let pollTimer: ReturnType<typeof setInterval> | null = null;
+
     const cleanup = () => {
       if (closed) return;
       closed = true;
-      unsub();
-      clearInterval(hbTimer);
-      clearInterval(pollTimer);
+      unsub?.();
+      unsub = null;
+      if (hbTimer) {
+        clearInterval(hbTimer);
+        hbTimer = null;
+      }
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
       if (!reply.raw.writableEnded) {
         reply.raw.end();
       }
     };
 
-    const unsub = await deps.wakeupBus.subscribeTenantRunsReady(principal.tenantId, (runId) => {
-      if (!closed && !reply.raw.writableEnded) {
+    req.raw.on("close", cleanup);
+    req.raw.on("error", cleanup);
+    reply.raw.on("close", cleanup);
+
+    const subUnsub = await deps.wakeupBus.subscribeTenantRunsReady(principal.tenantId, (runId) => {
+      if (!closed && !reply.raw.destroyed && !reply.raw.writableEnded) {
         reply.raw.write(`event: run_updated\ndata: ${JSON.stringify({ runId })}\n\n`);
       }
     });
-    if (req.raw.destroyed || reply.raw.writableEnded) {
-      unsub();
+    if (closed || req.raw.destroyed || reply.raw.destroyed || reply.raw.writableEnded) {
+      subUnsub();
+      cleanup();
       return;
     }
+    unsub = subUnsub;
 
-    const hbTimer = setInterval(() => {
-      if (!closed && !reply.raw.writableEnded) {
+    hbTimer = setInterval(() => {
+      if (!closed && !reply.raw.destroyed && !reply.raw.writableEnded) {
         reply.raw.write(": heartbeat\n\n");
       }
     }, heartbeatMs);
     hbTimer.unref?.();
 
-    const pollTimer = setInterval(() => {
-      if (!closed && deps.wakeupBus.isRedisDegraded() && !reply.raw.writableEnded) {
+    pollTimer = setInterval(() => {
+      if (!closed && deps.wakeupBus.isRedisDegraded() && !reply.raw.destroyed && !reply.raw.writableEnded) {
         reply.raw.write(`event: run_updated\ndata: ${JSON.stringify({ runId: "*" })}\n\n`);
       }
-    }, fallbackPollMs);
+    }, tenantFallbackPollMs);
     pollTimer.unref?.();
 
-    req.raw.on("close", cleanup);
-    req.raw.on("error", cleanup);
     reply.raw.write(`event: connected\ndata: {}\n\n`);
   });
 
@@ -118,22 +134,37 @@ export function registerSseRoutes(app: FastifyInstance, deps: SseRoutesDeps): vo
     });
 
     let closed = false;
+    let setupComplete = false;
     let flushing = false;
     let pendingFlush = false;
+    let unsub: (() => void) | null = null;
+    let hbTimer: ReturnType<typeof setInterval> | null = null;
+    let pollTimer: ReturnType<typeof setInterval> | null = null;
 
     const cleanup = () => {
       if (closed) return;
       closed = true;
-      unsub();
-      clearInterval(hbTimer);
-      clearInterval(pollTimer);
+      unsub?.();
+      unsub = null;
+      if (hbTimer) {
+        clearInterval(hbTimer);
+        hbTimer = null;
+      }
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
       if (!reply.raw.writableEnded) {
         reply.raw.end();
       }
     };
 
+    req.raw.on("close", cleanup);
+    req.raw.on("error", cleanup);
+    reply.raw.on("close", cleanup);
+
     const flushFromDb = async (): Promise<void> => {
-      if (closed) return;
+      if (closed || reply.raw.destroyed || reply.raw.writableEnded) return;
       if (flushing) {
         pendingFlush = true;
         return;
@@ -146,7 +177,7 @@ export function registerSseRoutes(app: FastifyInstance, deps: SseRoutesDeps): vo
             listRunEvents(c, runId, lastSentSeq),
           );
           for (const ev of events) {
-            if (closed) return;
+            if (closed || reply.raw.destroyed || reply.raw.writableEnded) return;
             if (ev.seq <= lastSentSeq) continue;
             lastSentSeq = ev.seq;
             reply.raw.write(`id: ${ev.seq}\nevent: ${ev.eventType}\ndata: ${JSON.stringify(ev)}\n\n`);
@@ -163,20 +194,28 @@ export function registerSseRoutes(app: FastifyInstance, deps: SseRoutesDeps): vo
       }
     };
 
-    // 1. Await active Redis subscription BEFORE initial DB catch-up to close the subscribe/read race window
-    const unsub = await deps.wakeupBus.subscribeRunEventsReady(runId, (seq) => {
+    // 1. Await active Redis subscription BEFORE initial DB catch-up to close the subscribe/read race window.
+    //    Callbacks arriving while SUBSCRIBE is in-flight mark pendingFlush instead of running before setup completes.
+    const subUnsub = await deps.wakeupBus.subscribeRunEventsReady(runId, (seq) => {
+      if (closed) return;
       if (seq === 0 || seq > lastSentSeq) {
+        if (!setupComplete) {
+          pendingFlush = true;
+          return;
+        }
         void flushFromDb();
       }
     });
-    if (req.raw.destroyed || reply.raw.writableEnded) {
-      unsub();
+    if (closed || req.raw.destroyed || reply.raw.destroyed || reply.raw.writableEnded) {
+      subUnsub();
+      cleanup();
       return;
     }
+    unsub = subUnsub;
 
     // 2. Heartbeat comment every 15s (also runs periodic reconciliation safety check)
-    const hbTimer = setInterval(() => {
-      if (!closed && !reply.raw.writableEnded) {
+    hbTimer = setInterval(() => {
+      if (!closed && !reply.raw.destroyed && !reply.raw.writableEnded) {
         reply.raw.write(": heartbeat\n\n");
         void flushFromDb();
       }
@@ -184,15 +223,14 @@ export function registerSseRoutes(app: FastifyInstance, deps: SseRoutesDeps): vo
     hbTimer.unref?.();
 
     // 3. 1s DB fallback poll whenever Redis is degraded
-    const pollTimer = setInterval(() => {
+    pollTimer = setInterval(() => {
       if (!closed && deps.wakeupBus.isRedisDegraded()) {
         void flushFromDb();
       }
     }, fallbackPollMs);
     pollTimer.unref?.();
 
-    req.raw.on("close", cleanup);
-    req.raw.on("error", cleanup);
+    setupComplete = true;
 
     // Initial catch-up
     await flushFromDb();

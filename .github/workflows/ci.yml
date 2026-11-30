@@ -89,6 +89,7 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - run: pnpm build
       - run: pnpm exec playwright install chromium --with-deps
       - run: ./infra/scripts/bootstrap-floci.sh
       - run: pnpm test:e2e

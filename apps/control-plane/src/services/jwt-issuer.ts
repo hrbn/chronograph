@@ -1,4 +1,7 @@
-import { createPublicKey, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
+import { createPublicKey, randomBytes, scrypt, scryptSync, timingSafeEqual } from "node:crypto";
+import { promisify } from "node:util";
+
+const scryptAsync = promisify(scrypt);
 import {
   exportJWK,
   generateKeyPair,
@@ -30,15 +33,15 @@ export function hashWorkerSecret(secret: string): string {
   return `scrypt$${salt}$${derived}`;
 }
 
-export function verifyWorkerSecret(secret: string, storedHash: string): boolean {
+export async function verifyWorkerSecret(secret: string, storedHash: string): Promise<boolean> {
   const parts = storedHash.split("$");
   if (parts.length !== 3 || parts[0] !== "scrypt") {
     return false;
   }
   const salt = parts[1]!;
   const expectedHex = parts[2]!;
-  if (!/^[0-9a-f]+$/i.test(expectedHex)) return false;
-  const derived = scryptSync(secret, salt, expectedHex.length / 2);
+  if (!/^[0-9a-f]+$/i.test(expectedHex) || expectedHex.length % 2 !== 0) return false;
+  const derived = (await scryptAsync(secret, salt, expectedHex.length / 2)) as Buffer;
   const expected = Buffer.from(expectedHex, "hex");
   return derived.length === expected.length && timingSafeEqual(derived, expected);
 }

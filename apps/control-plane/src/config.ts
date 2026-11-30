@@ -28,7 +28,7 @@ const EnvSchema = z.object({
   WEBAUTHN_RP_NAME: z.string().default("Chronograph"),
   WEBAUTHN_RP_ID: z.string().default("localhost"),
   WEBAUTHN_ORIGIN: z.string().url().default("http://localhost:8080"),
-  RATE_LIMIT_API_PER_MIN: z.coerce.number().int().positive().default(120),
+  RATE_LIMIT_API_PER_MIN: z.coerce.number().int().positive().default(600),
   RATE_LIMIT_WEBHOOK_PER_MIN: z.coerce.number().int().positive().default(60),
   ENABLE_DEMO_CHAOS: z
     .union([z.boolean(), z.string()])

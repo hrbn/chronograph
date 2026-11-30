@@ -57,10 +57,11 @@ Chronograph provisions its complete local infrastructure—VPC, RDS PostgreSQL 1
 
 ```bash
 pnpm install
+pnpm build
 ./infra/scripts/bootstrap-floci.sh
 ```
 
-The bootstrap script builds the Docker images, boots Floci, runs `tofu apply`, applies SQL migrations (`001`–`005`), seeds Cognito users + tenant memberships + demo runs, and waits for `http://localhost:8080/readyz` (`/livez` and `/readyz`).
+The bootstrap script builds the Docker images, boots Floci, runs `tofu apply`, applies SQL migrations (`001`–`007`), seeds Cognito users + tenant memberships + demo runs, and waits for `http://localhost:8080/readyz` (`/livez` and `/readyz`).
 
 ### 2. Open the Consoles
 

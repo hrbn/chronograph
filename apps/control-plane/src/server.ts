@@ -113,7 +113,11 @@ export async function buildControlPlaneServer(deps: ControlPlaneServerDeps): Pro
     store: createFastifyRateLimitStore(rateLimiter, 60_000),
     allowList: (req) => {
       const url = req.url;
-      return !url.startsWith("/v1/") || url.startsWith("/v1/worker/") || url.startsWith("/v1/webhooks/");
+      return (
+        !url.startsWith("/v1/") ||
+        (url.startsWith("/v1/worker/") && !url.startsWith("/v1/worker/auth/")) ||
+        url.startsWith("/v1/webhooks/")
+      );
     },
     keyGenerator: async (req) => {
       let tenantKey: string | null = null;
@@ -142,6 +146,7 @@ export async function buildControlPlaneServer(deps: ControlPlaneServerDeps): Pro
     apiPool,
     wakeupBus,
     metrics,
+    rateLimiter,
     rateLimitPerMin: deps.config.RATE_LIMIT_WEBHOOK_PER_MIN,
   });
   registerRunsRoutes(app, { apiPool, wakeupBus, resolvePrincipal });

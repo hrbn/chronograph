@@ -18,7 +18,23 @@ export function registerWorkerAuthRoutes(
 ): void {
   const ttlSeconds = deps.tokenTtlSeconds ?? 900;
 
-  app.post("/v1/worker/auth/token", async (req, reply) => {
+  app.post(
+    "/v1/worker/auth/token",
+    {
+      config: {
+        rateLimit: {
+          max: 30,
+          timeWindow: 60_000,
+          allowList: [],
+          keyGenerator: (req) => `worker-auth:${req.ip}`,
+          errorResponseBuilder: (_req, ctx) => ({
+            statusCode: ctx.statusCode,
+            error: "Worker token rate limit exceeded",
+          }),
+        },
+      },
+    },
+    async (req, reply) => {
     const parsed = WorkerTokenRequestSchema.safeParse(req.body);
     if (!parsed.success) {
       deps.metrics.authFailuresTotal.inc({ status: "400", error_class: "WORKER_TOKEN_BAD_REQUEST" });
@@ -27,7 +43,7 @@ export function registerWorkerAuthRoutes(
 
     const { clientId, clientSecret, workerBuildId } = parsed.data;
     const client = await lookupWorkerClient(deps.apiPool, clientId);
-    if (!client || !verifyWorkerSecret(clientSecret, client.secretHash)) {
+    if (!client || !(await verifyWorkerSecret(clientSecret, client.secretHash))) {
       deps.metrics.authFailuresTotal.inc({ status: "401", error_class: "WORKER_INVALID_CREDENTIALS" });
       return reply.code(401).send({ error: "Invalid worker client credentials" });
     }
