@@ -360,4 +360,182 @@ describe("@chronograph/worker", () => {
     expect(turnTransport.releaseTask).toHaveBeenCalledWith("99", { fenceToken: "1" });
     expect(turnTransport.completeTask).not.toHaveBeenCalled();
   });
+
+  it("skips failTask after 409 lease loss, ignores transient 503 heartbeats, and clears deadline timer before output validation", async () => {
+    // 1. 409 lease loss followed by activity throw MUST NOT emit failTask
+    const abortThrowingAct = defineActivity({
+      name: "abort-throw",
+      input: z.object({}),
+      async run(ctx) {
+        await ctx.heartbeat({ pct: 10 });
+        if (ctx.signal.aborted) {
+          throw new Error("aborted after lease loss");
+        }
+        return { ok: true };
+      },
+    });
+    const lostTransport = makeMockTransport({
+      heartbeatTask: vi.fn(async () => ({ status: 409, body: { ok: false, cancelled: false } })),
+    });
+    await executeActivityTask({
+      task: makeActivityTask({ activityName: "abort-throw", payload: defaultPayloadCodec.encode({}) }),
+      activity: abortThrowingAct,
+      workerQueueMode: "live",
+      workerBuildId: "v1",
+      leaseDurationMs: 10_000,
+      transport: lostTransport,
+    });
+    expect(lostTransport.completeTask).not.toHaveBeenCalled();
+    expect(lostTransport.failTask).not.toHaveBeenCalled();
+
+    // 2. Transient 503 heartbeat MUST NOT abort a healthy activity
+    let abortedOn503 = false;
+    const resilientAct = defineActivity({
+      name: "resilient-503",
+      input: z.object({}),
+      async run(ctx) {
+        await ctx.heartbeat({ pct: 25 });
+        abortedOn503 = ctx.signal.aborted;
+        return { survived: true };
+      },
+    });
+    const transientTransport = makeMockTransport({
+      heartbeatTask: vi.fn(async () => ({ status: 503, body: undefined })),
+    });
+    await executeActivityTask({
+      task: makeActivityTask({ activityName: "resilient-503", payload: defaultPayloadCodec.encode({}) }),
+      activity: resilientAct,
+      workerQueueMode: "live",
+      workerBuildId: "v1",
+      leaseDurationMs: 10_000,
+      transport: transientTransport,
+    });
+    expect(abortedOn503).toBe(false);
+    expect(transientTransport.completeTask).toHaveBeenCalledTimes(1);
+    expect(transientTransport.failTask).not.toHaveBeenCalled();
+
+    // 3. Deadline timer cleared immediately after activity.run so slow output validation still completes
+    const slowOutputSchema = {
+      "~standard": {
+        version: 1 as const,
+        vendor: "test",
+        validate: async (value: unknown) => {
+          await new Promise((r) => setTimeout(r, 80));
+          return { value };
+        },
+      },
+    };
+    const fastAct = defineActivity({
+      name: "fast-act",
+      input: z.object({}),
+      output: slowOutputSchema,
+      async run() {
+        return { ok: true };
+      },
+    });
+    const valTransport = makeMockTransport();
+    await executeActivityTask({
+      task: makeActivityTask({
+        activityName: "fast-act",
+        payload: defaultPayloadCodec.encode({}),
+        timeoutMs: 40,
+      }),
+      activity: fastAct,
+      workerQueueMode: "live",
+      workerBuildId: "v1",
+      leaseDurationMs: 10_000,
+      transport: valTransport,
+    });
+    expect(valTransport.completeTask).toHaveBeenCalledTimes(1);
+    expect(valTransport.failTask).not.toHaveBeenCalled();
+  });
+
+  it("handles oversized WORKFLOW_TURN output deterministically as FAIL and isolates concurrent dispatch errors", async () => {
+    const oversizedWf = defineWorkflow({
+      name: "wf-oversized",
+      queue: "payments",
+      input: z.object({}),
+      async run() {
+        return { blob: "x".repeat(300_000) };
+      },
+    });
+
+    let claimed = false;
+    const errors: unknown[] = [];
+    const transport = makeMockTransport({
+      claimTasks: vi.fn(async (req) => {
+        if (claimed || req.taskType !== "WORKFLOW_TURN") {
+          await new Promise((r) => setTimeout(r, 40));
+          return { tasks: [] };
+        }
+        claimed = true;
+        return {
+          tasks: [
+            makeActivityTask({
+              id: "101",
+              runId: "run-throw",
+              taskType: "WORKFLOW_TURN",
+              workflowName: "wf-oversized",
+            }),
+            makeActivityTask({
+              id: "102",
+              runId: "run-big",
+              taskType: "WORKFLOW_TURN",
+              workflowName: "wf-oversized",
+            }),
+          ],
+        };
+      }),
+      getRunEvents: vi.fn(async (runId) => {
+        if (runId === "run-throw") {
+          throw new Error("simulated transient 500");
+        }
+        return {
+          events: [
+            {
+              runId,
+              seq: 1,
+              tenantId: "t1",
+              eventType: "WORKFLOW_STARTED",
+              commandId: null,
+              scheduledSeq: null,
+              workerBuildId: "v1",
+              payload: {
+                workflowName: "wf-oversized",
+                workflowId: "wf-1",
+                queueName: "payments",
+                input: defaultPayloadCodec.encode({}),
+              },
+              traceContext: null,
+              createdAt: "2026-12-22T00:00:00.000Z",
+            },
+          ],
+        };
+      }),
+    });
+
+    const worker = new ChronographWorker({
+      transport,
+      queueName: "payments",
+      queueMode: "live",
+      workflows: [oversizedWf],
+      concurrency: 2,
+      pollWaitMs: 50,
+      drainTimeoutMs: 1_000,
+      onError: (err) => errors.push(err),
+    });
+    worker.start();
+    await new Promise((r) => setTimeout(r, 150));
+    await worker.stop();
+
+    expect(errors.length).toBeGreaterThanOrEqual(1);
+    expect(transport.completeTask).toHaveBeenCalledWith(
+      "102",
+      expect.objectContaining({
+        taskType: "WORKFLOW_TURN",
+        outcome: "FAIL",
+        error: expect.objectContaining({ code: "PAYLOAD_TOO_LARGE" }),
+      }),
+    );
+  });
 });

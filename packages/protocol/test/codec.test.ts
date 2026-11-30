@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
   ActivityFailureError,
@@ -6,9 +7,11 @@ import {
   buildApprovalChallenge,
   bytesToHex,
   canonicalJsonDigest,
+  coerceEncodedPayload,
   createPayloadCodec,
   defaultPayloadCodec,
   ForkValidationError,
+  isEncodedPayload,
   MAX_PAYLOAD_UTF8_BYTES,
   NonDeterminismError,
   NonRetryableError,
@@ -48,14 +51,82 @@ describe("@chronograph/protocol codec & telemetry", () => {
     expect(decoded.tags).toEqual(complex.tags);
     expect(decoded.meta).toEqual(complex.meta);
     expect(decoded.errors[0]).toBeInstanceOf(NonRetryableError);
+    expect((decoded.errors[0] as NonRetryableError).details).toEqual({ reason: "limit" });
     expect(decoded.errors[1]).toBeInstanceOf(ActivityFailureError);
+    expect((decoded.errors[1] as ActivityFailureError).attempt).toBe(3);
     expect(decoded.errors[2]).toBeInstanceOf(ApprovalExpiredError);
     expect(decoded.errors[3]).toBeInstanceOf(SignalTimeoutError);
     expect(decoded.errors[4]).toBeInstanceOf(UnmockedShadowActivityError);
     expect(decoded.errors[5]).toBeInstanceOf(NonDeterminismError);
     expect(decoded.errors[6]).toBeInstanceOf(ActivityTimeoutError);
+    expect((decoded.errors[6] as ActivityTimeoutError).timeoutMs).toBe(5_000);
     expect(decoded.errors[7]).toBeInstanceOf(PayloadTooLargeError);
+    expect((decoded.errors[7] as PayloadTooLargeError).byteLength).toBe(300_000);
+    expect((decoded.errors[7] as PayloadTooLargeError).maxBytes).toBe(262_144);
     expect(decoded.errors[8]).toBeInstanceOf(ForkValidationError);
+    expect((decoded.errors[8] as ForkValidationError).details).toEqual({ seq: 3 });
+  });
+
+  it("validates isEncodedPayload and enforces 256 KiB guardrail in coerceEncodedPayload", () => {
+    expect(isEncodedPayload({ v: 1, encoding: "superjson", data: { ok: true } })).toBe(true);
+    expect(isEncodedPayload({ v: 1, encoding: "superjson", data: 1, meta: { values: {} } })).toBe(true);
+    expect(isEncodedPayload({ v: 1, encoding: "superjson", data: 1, meta: "bad" })).toBe(false);
+    expect(isEncodedPayload({ v: 1, encoding: "superjson", data: 1, meta: [] })).toBe(false);
+    expect(isEncodedPayload({ v: 2, encoding: "superjson", data: 1 })).toBe(false);
+    expect(isEncodedPayload(null)).toBe(false);
+
+    // Raw value is encoded; valid pre-encoded envelope is normalized (extra keys stripped)
+    const fromRaw = coerceEncodedPayload({ hello: "world" });
+    expect(fromRaw).toEqual(defaultPayloadCodec.encode({ hello: "world" }));
+
+    const withExtra = { v: 1, encoding: "superjson", data: { k: 1 }, extraField: "drop-me" };
+    const normalized = coerceEncodedPayload(withExtra);
+    expect(normalized).toEqual({ v: 1, encoding: "superjson", data: { k: 1 } });
+    expect("extraField" in normalized).toBe(false);
+
+    // Pre-encoded oversized envelope MUST throw PayloadTooLargeError
+    const oversizedEnvelope = {
+      v: 1,
+      encoding: "superjson" as const,
+      data: "x".repeat(MAX_PAYLOAD_UTF8_BYTES),
+    };
+    expect(() => coerceEncodedPayload(oversizedEnvelope)).toThrow(PayloadTooLargeError);
+    expect(() => coerceEncodedPayload({ v: 1, encoding: "superjson", data: "x".repeat(200) }, 64)).toThrow(
+      PayloadTooLargeError,
+    );
+  });
+
+  it("matches node:crypto SHA-256 across single-block, 56-byte boundary, and multi-block inputs", () => {
+    const vectors: unknown[] = [
+      "",
+      "abc",
+      "a".repeat(55),
+      "a".repeat(56),
+      "a".repeat(64),
+      { nested: "b".repeat(200), nums: [1, 2, 3] },
+    ];
+    for (const v of vectors) {
+      const actual = bytesToHex(canonicalJsonDigest(v));
+      const canonical =
+        typeof v === "string"
+          ? JSON.stringify(v)
+          : '{"nested":"' + "b".repeat(200) + '","nums":[1,2,3]}';
+      const expected = createHash("sha256").update(canonical, "utf8").digest("hex");
+      expect(actual).toBe(expected);
+    }
+
+    const challengeInput = {
+      nonce: "n-1",
+      approvalId: "00000000-0000-4000-8000-000000000001",
+      runId: "00000000-0000-4000-8000-000000000002",
+      scheduledSeq: 7,
+      decision: "APPROVED" as const,
+      payloadDigestHex: "deadbeef",
+    };
+    const expectedB64Url = createHash("sha256")
+      .update("n-1:00000000-0000-4000-8000-000000000001:00000000-0000-4000-8000-000000000002:7:APPROVED:deadbeef")
+      .digest("base64url");
+    expect(buildApprovalChallenge(challengeInput)).toBe(expectedB64Url);
   });
 
   it("enforces the 256 KiB UTF-8 payload guardrail", () => {

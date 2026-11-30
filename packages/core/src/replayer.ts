@@ -204,6 +204,33 @@ export async function replayWorkflowTurn(opts: ReplayTurnOptions): Promise<Repla
   // Losing race branch prefixes are exempted from post-completion unconsumed-intent quarantine
   const losingRaceBranchPrefixes = new Set<string>();
 
+  function pruneLosingRaceBranch(prefix: string): void {
+    losingRaceBranchPrefixes.add(prefix);
+    const slashPrefix = `${prefix}/`;
+    for (let i = signalWaiters.length - 1; i >= 0; i--) {
+      const w = signalWaiters[i]!;
+      if (w.commandId === prefix || w.commandId.startsWith(slashPrefix)) {
+        signalWaiters.splice(i, 1);
+      }
+    }
+    for (const cmdId of [...pendingByCommandId.keys()]) {
+      if (cmdId === prefix || cmdId.startsWith(slashPrefix)) {
+        pendingByCommandId.delete(cmdId);
+      }
+    }
+    for (let i = bufferedCommands.length - 1; i >= 0; i--) {
+      const c = bufferedCommands[i]!;
+      if (
+        (c.type === "SCHEDULE_ACTIVITY" ||
+          c.type === "START_TIMER" ||
+          c.type === "REQUEST_APPROVAL") &&
+        (c.commandId === prefix || c.commandId.startsWith(slashPrefix))
+      ) {
+        bufferedCommands.splice(i, 1);
+      }
+    }
+  }
+
   let currentWatermark = 0;
   let inLivePhase = false;
   let hasRaceResolution = false;
@@ -312,14 +339,16 @@ export async function replayWorkflowTurn(opts: ReplayTurnOptions): Promise<Repla
             pendingByCommandId.delete(waiter.timeoutCommandId);
           } else {
             const openTimer = openScheduledByCommandId.get(waiter.timeoutCommandId);
-            if (openTimer && inLivePhase) {
-              bufferedCommands.push({
-                type: "CANCEL_TIMER",
-                commandId: waiter.timeoutCommandId,
-                scheduledSeq: openTimer.scheduledSeq,
-                timerKey: openTimer.targetName,
-                reason: "signal_received",
-              });
+            if (openTimer) {
+              if (inLivePhase) {
+                bufferedCommands.push({
+                  type: "CANCEL_TIMER",
+                  commandId: waiter.timeoutCommandId,
+                  scheduledSeq: openTimer.scheduledSeq,
+                  timerKey: openTimer.targetName,
+                  reason: "signal_received",
+                });
+              }
               openScheduledByCommandId.delete(waiter.timeoutCommandId);
             }
           }
@@ -489,6 +518,7 @@ export async function replayWorkflowTurn(opts: ReplayTurnOptions): Promise<Repla
             });
             pendingByCommandId.set(timeoutCommandId, d as Deferred);
           } else {
+            guardCommandBudget();
             const fireAt = new Date(nowFn().getTime() + parseDurationMs(waitOpts.timeout)).toISOString();
             bufferedCommands.push({
               type: "START_TIMER",
@@ -501,6 +531,9 @@ export async function replayWorkflowTurn(opts: ReplayTurnOptions): Promise<Repla
           }
         }
 
+        if (!timeoutCommandId) {
+          guardCommandBudget();
+        }
         signalWaiters.push({
           signalName,
           commandId,
@@ -526,6 +559,7 @@ export async function replayWorkflowTurn(opts: ReplayTurnOptions): Promise<Repla
           return d.promise;
         }
 
+        guardCommandBudget();
         const expiresAt =
           apprOpts.timeout !== undefined
             ? new Date(nowFn().getTime() + parseDurationMs(apprOpts.timeout)).toISOString()
@@ -593,6 +627,7 @@ export async function replayWorkflowTurn(opts: ReplayTurnOptions): Promise<Repla
           patchCache.set(key, false);
           return false;
         }
+        guardCommandBudget();
         bufferedCommands.push({
           type: "RECORD_PATCH",
           commandId: scope.patchId(patchId),
@@ -648,10 +683,18 @@ export async function replayWorkflowTurn(opts: ReplayTurnOptions): Promise<Repla
               losingRaceBranchPrefixes.add(b.prefix);
             }
           }
-          const value = await winnerEntry.promise;
-          return { winner: recordedWinner, value } as {
-            [K in keyof T]: { winner: K; value: Awaited<ReturnType<T[K]>> };
-          }[keyof T];
+          try {
+            const value = await winnerEntry.promise;
+            return { winner: recordedWinner, value } as {
+              [K in keyof T]: { winner: K; value: Awaited<ReturnType<T[K]>> };
+            }[keyof T];
+          } finally {
+            for (const b of branchPromises) {
+              if (b.branchKey !== recordedWinner) {
+                pruneLosingRaceBranch(b.prefix);
+              }
+            }
+          }
         }
 
         const settled = await Promise.race(
@@ -673,11 +716,11 @@ export async function replayWorkflowTurn(opts: ReplayTurnOptions): Promise<Repla
           winnerBranchKey: settled.winner,
         });
 
-        // Record losing branch prefixes and emit explicit cancellations for still-open commands
-        // (even when the winning branch rejected!)
+        // Detach losing branch waiters/pending deferreds/same-turn buffered commands and emit
+        // explicit cancellations for already-recorded open commands (even when winner rejected).
         for (const loser of branchPromises) {
           if (loser.branchKey === settled.winner) continue;
-          losingRaceBranchPrefixes.add(loser.prefix);
+          pruneLosingRaceBranch(loser.prefix);
           for (const [cmdId, info] of openScheduledByCommandId.entries()) {
             if (!cmdId.startsWith(`${loser.prefix}/`)) continue;
             if (info.kind === "TIMER") {
@@ -852,9 +895,6 @@ export async function replayWorkflowTurn(opts: ReplayTurnOptions): Promise<Repla
       };
     }
     if (hasFailure) {
-      if (failureErr instanceof NonDeterminismError && quarantineDiff) {
-        return { kind: "QUARANTINE", diff: quarantineDiff };
-      }
       return {
         kind: "FAIL",
         error: toErrorEnvelope(failureErr),

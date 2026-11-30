@@ -92,9 +92,11 @@ export async function executeActivityTask(opts: ExecuteActivityOptions): Promise
       leaseDurationMs: opts.leaseDurationMs,
       ...(progress !== undefined ? { progress } : {}),
     });
-    if (res.status === 409 || !res.body?.ok || res.body.cancelled) {
+    if (res.status === 409 || res.status === 403 || res.body?.cancelled === true) {
       leaseLostOrCancelled = true;
-      controller.abort(new Error(res.body?.cancelled ? "Activity cancelled" : "Lease lost (409)"));
+      controller.abort(
+        new Error(res.body?.cancelled ? "Activity cancelled" : `Lease lost (${res.status})`),
+      );
     }
   };
 
@@ -153,21 +155,30 @@ export async function executeActivityTask(opts: ExecuteActivityOptions): Promise
     // Prevent unhandled rejection if the activity rejects after the deadline timer already fired
     runPromise.catch(() => {});
 
-    const rawOutput =
-      executionTimeoutMs !== undefined
-        ? await Promise.race([
-            runPromise,
-            new Promise<never>((_resolve, reject) => {
-              execDeadlineTimer = setTimeout(() => {
-                executionTimedOut = true;
-                const timeoutErr = new ActivityTimeoutError(activity.name, executionTimeoutMs);
-                controller.abort(timeoutErr);
-                reject(timeoutErr);
-              }, executionTimeoutMs);
-              execDeadlineTimer.unref?.();
-            }),
-          ])
-        : await runPromise;
+    let rawOutput: unknown;
+    if (executionTimeoutMs !== undefined) {
+      try {
+        rawOutput = await Promise.race([
+          runPromise,
+          new Promise<never>((_resolve, reject) => {
+            execDeadlineTimer = setTimeout(() => {
+              executionTimedOut = true;
+              const timeoutErr = new ActivityTimeoutError(activity.name, executionTimeoutMs);
+              controller.abort(timeoutErr);
+              reject(timeoutErr);
+            }, executionTimeoutMs);
+            execDeadlineTimer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (execDeadlineTimer) {
+          clearTimeout(execDeadlineTimer);
+          execDeadlineTimer = null;
+        }
+      }
+    } else {
+      rawOutput = await runPromise;
+    }
     const validatedOutput = activity.output
       ? await validateStandardSchema(activity.output, rawOutput, `activity-output:${activity.name}`)
       : rawOutput;
@@ -184,7 +195,7 @@ export async function executeActivityTask(opts: ExecuteActivityOptions): Promise
       traceContext: injectTraceContext(),
     });
   } catch (err) {
-    if (leaseLostOrCancelled && !executionTimedOut) {
+    if (leaseLostOrCancelled) {
       // Lease was already lost or explicitly canceled; do not emit spurious fail
       return;
     }
