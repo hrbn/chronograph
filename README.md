@@ -1,16 +1,12 @@
 # Chronograph
 
-**A self-hosted, PostgreSQL-native durable execution and time-travel workflow engine in TypeScript.**
+Chronograph is a self-hosted durable execution engine for TypeScript workflows. It keeps all workflow state in a single PostgreSQL 17 primary, and its workflows can run for days and survive worker crashes. It's built for teams that don't need Temporal's sharded history partitions.
 
-Chronograph executes multi-day, crash-resilient TypeScript workflows backed by a single PostgreSQL 17 primary. Rather than rebuilding Temporal at hyperscale, Chronograph makes a deliberate architectural bet for the 90% of teams that do not need sharded History partitions:
-
-- **ACID Transactional Triggering (`startWorkflowInTx` / `signalWorkflowInTx`)**: Start or signal a workflow inside the exact same PostgreSQL `COMMIT` as your application write—eliminating the dual-write problem and custom outbox/CDC relays.
-- **Zero-Bundler Explicit Determinism**: Author workflows in standard Node/TypeScript using explicit primitives (`ctx.activity`, `ctx.sleep`, `ctx.all`, `ctx.race`, `ctx.waitForSignal`, `ctx.waitForApproval`, `ctx.now`, `ctx.randomUuid`, `ctx.patched`, `ctx.continueAsNew`) enforced by `@chronograph/eslint-plugin` and runtime non-determinism detection—no Webpack bundler or V8 isolate sandbox.
-- **Browser-Native Time-Travel & Disjoint CoW Fork-from-Step-N**: Scrub any historical step in the web debugger, override an activity output or mock side-effecting activities / inject synthetic signals, fork at clean zero-open-command boundaries into an isolated `shadow` worker queue via O(1) copy-on-write history segments, and inspect the live side-by-side diff without mutating the production run.
-- **First-Class WebAuthn/Passkey Approval Gates**: Pause sensitive workflows (`ctx.waitForApproval`) until an RBAC-authorized approver signs a challenge cryptographically bound to `(nonce, approval_id, run_id, scheduled_seq, decision, payload_digest)`, storing the verified assertion receipt inside the immutable event log.
-- **Measured Scaling Ceiling**: Ships a reproducible 5-suite benchmark harness (`@chronograph/bench`) quantifying exact PostgreSQL throughput, autovacuum bloat, replay scaling, timer storm drain rate, and live ECS crash recovery.
-
----
+- `startWorkflowInTx` and `signalWorkflowInTx` start or signal a workflow in the same PostgreSQL `COMMIT` as your application's write. This removes the dual-write problem without an outbox or CDC relay.
+- Workflows are plain Node.js TypeScript with no Webpack bundle and no V8 isolate. They call explicit primitives (`ctx.activity`, `ctx.sleep`, `ctx.all`, `ctx.race`, `ctx.waitForSignal`, `ctx.waitForApproval`, `ctx.now`, `ctx.randomUuid`, `ctx.patched`, `ctx.continueAsNew`). `@chronograph/eslint-plugin` flags nondeterministic APIs, and the replayer detects nondeterminism at runtime.
+- The web debugger can scrub to any past step of a run. From there you can override an activity's output, mock activities that have side effects, or inject synthetic signals. You then fork the run at a boundary where no commands are open. The fork runs on an isolated `shadow` worker queue, and its history is stored as copy-on-write segments that cost `O(1)` to create. The debugger shows a live diff against the production run, which the fork never modifies.
+- `ctx.waitForApproval` pauses a workflow until an approver with the required RBAC role signs a WebAuthn passkey challenge. The challenge is bound to `(nonce, approval_id, run_id, scheduled_seq, decision, payload_digest)`, and the verified assertion is stored as a receipt in the append-only event log.
+- `@chronograph/bench` has 5 reproducible benchmark suites. They measure PostgreSQL throughput, autovacuum bloat, replay time by history depth, how fast a burst of timers drains, and recovery when ECS tasks are stopped mid-run.
 
 ## Architecture
 
@@ -24,36 +20,34 @@ Chronograph executes multi-day, crash-resilient TypeScript workflows backed by a
 ┌─────────────────────┐  Ed25519 JWT   ┌───────────────────────────────┐      OTLP
 │ Worker Fleet        │◄──────────────►│ Control Plane (Fastify)       │────────────► Jaeger (:16686)
 │ · worker-live  (x2) │  HTTP RPC only │ · Worker RPC & Fencing        │
-│ · worker-shadow(x1) │  (zero DB creds)│ · OIDC + WebAuthn + RBAC      │      Pub/Sub + Rate Limit
+│ · worker-shadow(x1) │ (zero DB creds)│ · OIDC + WebAuthn + RBAC      │      Pub/Sub + Rate Limit
 │   fail-closed mocks │                │ · Fork/Diff + SSE Stream      │◄───────────► Redis 7 (Valkey)
-└─────────────────────┘                └──────────────┬────────────────┘   (non-authoritative; safe fallback)
+└─────────────────────┘                └──────────────┬────────────────┘   (non-authoritative, safe fallback)
                                                       │
          ┌────────────────────────────┐               │ Pool (RLS app role + system role)
          │ HA Scheduler & Reaper (x2) │───────────────▼──────────────────────────────┐
          │ · Timer wheel sweeper      │   PostgreSQL 17 (Authoritative Store)        │
          │ · Stale lease reaper       │   · workflow_runs · workflow_events          │
-         │ · Signal timeout sweeper   │   · task_queue (SKIP LOCKED + fencing_token) │
+         │ · Signal timeout sweeper   │   · task_queue (SKIP LOCKED + fence_token)   │
          └────────────────────────────┘   · run_fork_segments · approval_requests    │
                                           · FORCE ROW LEVEL SECURITY per tenant      │
                                           └──────────────────────────────────────────┘
 ```
 
-Workers **never connect to PostgreSQL directly**; all task leases, event fetches, heartbeats, completions, failures, and releases flow through the Control Plane over short-lived Ed25519 JWTs scoped to `(tenant_id, namespace, allowed_queues, queue_mode)`.
+Workers never connect to PostgreSQL. Every lease, event fetch, heartbeat, completion, failure, and release goes through the control plane. Each worker authenticates with a short-lived Ed25519 JWT scoped to `(tenant_id, namespace, queues[], queue_mode, worker_build_id)`.
 
----
+## Quickstart on a local Floci AWS stack
 
-## Quickstart (< 5 Minutes on Local Floci AWS Stack)
-
-Chronograph provisions its complete local infrastructure—VPC, RDS PostgreSQL 17, ElastiCache Valkey (Redis), Cognito OIDC User Pool, and ECS services (`control-plane`, `scheduler`, `worker-live`, `worker-shadow`, `jaeger`)—against [Floci](https://github.com/hectorvent/floci) using OpenTofu.
+The bootstrap script uses OpenTofu to provision the full local infrastructure against [Floci](https://github.com/hectorvent/floci) in under 5 minutes. That includes a VPC, RDS PostgreSQL 17, ElastiCache Valkey (Redis), a Cognito OIDC user pool, and the ECS services `control-plane`, `scheduler`, `worker-live`, `worker-shadow`, and `jaeger`.
 
 ### Prerequisites
 
-- **Docker** (Docker Desktop or OrbStack)
-- **Node.js** `>= 22.0.0`
-- **pnpm** `12.x` (`corepack enable`)
-- **OpenTofu** (`tofu`) — optional if running via Docker (the bootstrap script automatically falls back to `ghcr.io/opentofu/opentofu:1.9`)
+- Docker (Docker Desktop or OrbStack)
+- Node.js 22.0.0 or later
+- pnpm 12.x (`corepack enable`)
+- OpenTofu (`tofu`), which is optional. Without it, the bootstrap script runs `ghcr.io/opentofu/opentofu:1.9` in Docker.
 
-### 1. Install, Provision & Seed
+### 1. Install, provision, and seed
 
 ```bash
 pnpm install
@@ -61,17 +55,17 @@ pnpm build
 ./infra/scripts/bootstrap-floci.sh
 ```
 
-The bootstrap script builds the Docker images, boots Floci, runs `tofu apply`, applies SQL migrations (`001`–`007`), seeds Cognito users + tenant memberships + demo runs, and waits for `http://localhost:8080/readyz` (`/livez` and `/readyz`).
+The bootstrap script builds the Docker images, starts Floci, and runs `tofu apply`. It then applies SQL migrations `001` to `007` and seeds Cognito users, tenant memberships, and demo runs. It finishes when `http://localhost:8080/readyz` reports ready. The control plane also serves `/livez`.
 
-### 2. Open the Consoles
+### 2. Open the consoles
 
 | Service | URL | Notes |
 | --- | --- | --- |
-| **Chronograph Web UI & API** | http://localhost:8080 | Same-origin SPA + SSE + API |
-| **Jaeger Distributed Traces** | http://localhost:16686 | Services: `chronograph-control-plane`, `chronograph-scheduler`, `chronograph-worker-live`, `chronograph-worker-shadow` |
-| **Prometheus Metrics** | http://localhost:8080/metrics | `chronograph_redis_degraded`, `chronograph_transitions_total`, replay & schedule-to-start histograms |
+| Chronograph web UI and API | http://localhost:8080 | The SPA, SSE, and API share one origin |
+| Jaeger traces | http://localhost:16686 | Services are `chronograph-control-plane`, `chronograph-scheduler`, `chronograph-worker-live`, and `chronograph-worker-shadow` |
+| Prometheus metrics | http://localhost:8080/metrics | Includes `chronograph_redis_degraded`, `chronograph_transitions_total`, and histograms for replay time and schedule-to-start latency |
 
-**Seeded Demo Accounts** (password for all accounts: `DemoPassword123!`):
+All seeded demo accounts use the password `DemoPassword123!`.
 
 | Email | Roles |
 | --- | --- |
@@ -80,22 +74,29 @@ The bootstrap script builds the Docker images, boots Floci, runs `tofu apply`, a
 | `operator@demo.local` | `operator`, `viewer` |
 | `viewer@demo.local` | `viewer` |
 
-### 3. Interactive Demo Walkthrough
+### 3. Walk through the demo
 
-1. **WebAuthn/Passkey Approval (`$1,500` Vendor Payout)**:
-   - Open http://localhost:8080 and sign in as `admin@demo.local` (`DemoPassword123!`).
-   - Open Chrome DevTools → **More Tools → WebAuthn** → check **Enable virtual authenticator environment** → add a `ctap2` / `internal` authenticator with Resident Key & User Verification enabled.
-   - Navigate to **Approval Inbox**, click **Enroll Passkey**, then approve the `$1,500` vendor payout with Passkey step-up.
-   - Open the run in the **Time-Travel Scrubber** to inspect the `APPROVAL_RESOLVED` event and its cryptographic WebAuthn receipt (`credentialId`, `signCount`, `userVerified`, `payloadDigest`).
-2. **Fork-from-Step-N Time-Travel Fix (Malformed IBAN Run)**:
-   - Launch or open a failed `vendor-payout` run (failed at `disburse-funds` due to a malformed IBAN).
-   - Select `fetch-invoice` (`ACTIVITY_COMPLETED`) in the **Time-Travel Scrubber** and click **Fork from Step**.
-   - Override the output JSON with a valid IBAN (the modal automatically targets the clean post-parallel boundary with zero open commands) and configure activity mocks (e.g., `disburse-funds`) or optional synthetic signals.
-   - Watch the `shadow` worker complete the forked run without mutating the original run, then click **Compare vs Parent** to inspect the side-by-side **Diff Viewer** (`MATCH` prefix → `DIVERGED` suffix).
-3. **Live Chaos Failover (ECS `StopTask`)**:
-   - Open the **Live Chaos: Kill ECS Worker** panel on **Runs & Chaos**, click **Kill Worker** to invoke Floci ECS `StopTask`, and watch live active-lease telemetry and surviving/replacement worker takeover with zero duplicate side effects.
-4. **Distributed Tracing**:
-   - Open http://localhost:16686 to view correlated OpenTelemetry traces and Span Links across `chronograph-control-plane`, `chronograph-scheduler`, `chronograph-worker-live`, and `chronograph-worker-shadow`.
+#### Approve a $1,500 vendor payout with a passkey
+
+1. Open http://localhost:8080 and sign in as `admin@demo.local`.
+2. In Chrome DevTools, open More tools, then WebAuthn, and check "Enable virtual authenticator environment". Add an authenticator with protocol `ctap2` and transport `internal`, with resident key and user verification enabled.
+3. Go to Approval Inbox, click Enroll Passkey, and approve the $1,500 vendor payout with a passkey step-up.
+4. Open the run in the Time-Travel Scrubber. Its `APPROVAL_RESOLVED` event holds the WebAuthn receipt (`credentialId`, `signCount`, `userVerified`, `payloadDigest`).
+
+#### Fix a failed run with Fork-from-Step-N
+
+1. Open a failed `vendor-payout` run, or start one. The run fails at `disburse-funds` because the IBAN is malformed.
+2. In the Time-Travel Scrubber, select `fetch-invoice` (`ACTIVITY_COMPLETED`) and click Fork from Step.
+3. Replace the output JSON with a valid IBAN. The modal picks the clean boundary after the parallel branches, where no commands are open. You can also mock activities such as `disburse-funds` and add synthetic signals.
+4. The `shadow` worker completes the forked run, and the original run doesn't change. Click Compare vs Parent to open the Diff Viewer, which marks the shared prefix `MATCH` and everything after it `DIVERGED`.
+
+#### Stop a worker mid-run
+
+On the Runs & Chaos page, open the "Live Chaos: Kill ECS Worker" panel and click Kill Worker, which calls Floci ECS `StopTask`. The panel shows active leases as a surviving or replacement worker takes over the stopped worker's tasks. No side effect runs twice.
+
+#### View traces
+
+Open http://localhost:16686 to see correlated OpenTelemetry traces and span links across the control plane, the scheduler, and both workers.
 
 ### Teardown
 
@@ -103,11 +104,9 @@ The bootstrap script builds the Docker images, boots Floci, runs `tofu apply`, a
 docker rm -f chronograph-floci chronograph-pg-proxy $(docker ps -aq --filter name=floci-aws-) 2>/dev/null || true
 ```
 
----
+## Writing a workflow
 
-## Writing a Workflow
-
-Workflows are standard TypeScript modules (`*.workflow.ts`) validated statically by `@chronograph/eslint-plugin`:
+A workflow is a TypeScript module named `*.workflow.ts`. `@chronograph/eslint-plugin` checks these modules statically.
 
 ```ts
 import { defineActivity, defineWorkflow } from "@chronograph/sdk";
@@ -164,7 +163,9 @@ export const vendorPayoutWorkflow = defineWorkflow({
 });
 ```
 
-Triggering a workflow atomically inside your application's PostgreSQL transaction:
+`fetchInvoiceActivity` and `verifySanctionsActivity` are defined in [apps/demo-worker/src/activities/payout.activities.ts](./apps/demo-worker/src/activities/payout.activities.ts).
+
+To start a workflow inside your application's PostgreSQL transaction, pass the transaction to `startWorkflowInTx`. The workflow starts only if the transaction commits.
 
 ```ts
 import { fromPg, startWorkflowInTx } from "@chronograph/sdk/pg-tx";
@@ -180,53 +181,47 @@ await startWorkflowInTx(vendorPayoutWorkflow, { invoiceId, vendorId, iban, amoun
 await pgClient.query("COMMIT");
 ```
 
----
+## Benchmarks
 
-## Measured Benchmarks (B1–B5)
+The benchmarks ran on an Apple M5 Max (18 cores, 48 GB RAM, macOS arm64) against Floci RDS PostgreSQL 17.12 with `synchronous_commit = on`, `shared_buffers = 128MB`, and `max_wal_size = 1GB`. [docs/benchmarks.md](./docs/benchmarks.md) has the full tables, the knee-of-curve analysis, and instructions for reproducing each run.
 
-Measured on **Apple M5 Max (18 cores, 48 GB RAM, macOS arm64)** against Floci RDS **PostgreSQL 17.12** (`synchronous_commit = on`, `shared_buffers = 128MB`, `max_wal_size = 1GB`). Full tables, knee-of-curve analysis, and reproduction instructions are in [docs/benchmarks.md](./docs/benchmarks.md).
-
-| Suite | Workload | Measured Result |
+| Suite | Workload | Result |
 | --- | --- | --- |
-| **B1 — Direct Postgres** | 5-step workflow, 1→32 workers | **308 → 1,182.6 transitions/s** (`25.7 → 98.7 wf/s`, sched p99 `23 → 423 ms`, commit p99 `3.64 → 54.55 ms`) |
-| **B1 — Control-Plane HTTP** | 5-step workflow via Ed25519 RPC, 1→32 workers | Peaks at **837 transitions/s** (`69.8 wf/s`) @ 4w (sched p99 `8 ms`, commit p99 `8.06 ms`), saturates by 32w (`548/s`) |
-| **B2 — Queue Bloat Soak** | 120s smoke soak paced @ 300 transitions/s | **36,055 transitions** (`299.7–300.8/s`), max `11,985` dead tuples, WAL `1.15–2.3 MB/s`, p99 `13.27 → 14.68 ms` |
-| **B3 — Replay Depth Scaling** | 10 → 5,000 steps (`db_fetch`, `http_fetch`, `js_replay`) | 100 steps: **3.88 ms** total p95 (`2.89 ms` HTTP) · 1,000 steps: **26.82 ms** (`13.38 ms` HTTP) · 5,000 steps: **171.95 ms** (`55.05 ms` HTTP) |
-| **B4 — Timer Burst Storm** | 10,000 simultaneous timers, 2 sweepers | Drained in **6.19 s** (**1,616.6 timers/s**; SLO `< 15 s`) |
-| **B5 — Live ECS Chaos** | 100 workflows under 2 ECS `StopTask` kills | **100 / 100 completed** in 18.34 s · **0 duplicates** · **0 DLQ** |
+| B1, direct PostgreSQL | 5-step workflow, 1 to 32 workers | 308 to 1,182.6 transitions/s (25.7 to 98.7 workflows/s). Schedule p99 rises from 23 to 423 ms and commit p99 from 3.64 to 54.55 ms. |
+| B1, control-plane HTTP | 5-step workflow over Ed25519 RPC, 1 to 32 workers | Peaks at 837 transitions/s (69.8 workflows/s) with 4 workers, with schedule p99 of 8 ms and commit p99 of 8.06 ms. Saturates by 32 workers at 548 transitions/s. |
+| B2, queue bloat soak | 120 s smoke soak paced at 300 transitions/s | 36,055 transitions (299.7 to 300.8/s). Dead tuples peak at 11,985, WAL runs at 1.15 to 2.3 MB/s, and p99 moves from 13.27 to 14.68 ms. |
+| B3, replay depth | 10 to 5,000 steps (`db_fetch`, `http_fetch`, `js_replay`) | Total replay p95 is 3.88 ms at 100 steps, 26.82 ms at 1,000 steps, and 171.95 ms at 5,000 steps. HTTP fetch p95 at those depths is 2.89, 13.38, and 55.05 ms. |
+| B4, timer burst | 10,000 timers due at once, 2 sweepers | Drained in 6.19 s (1,616.6 timers/s) against an SLO of 15 s. |
+| B5, live ECS chaos | 100 workflows, 2 ECS `StopTask` kills | All 100 completed in 18.34 s with 0 duplicates and 0 dead-lettered tasks. |
 
----
+## Repository structure
 
-## Repository Structure
-
-| Path | Package / Purpose |
+| Path | Contents |
 | --- | --- |
-| `packages/protocol` | Browser-safe Zod wire schemas, pure-JS SHA-256 + SuperJSON codec, event/role constants, server-only `/telemetry` (OTel + Prometheus) |
-| `packages/db` | PostgreSQL 17 migrations (`001`–`005`), `FORCE RLS`, `SECURITY DEFINER` tx ingress, strict global-lock-order `SKIP LOCKED` repositories |
-| `packages/core` | Deterministic microtask-quiescence replayer, `ctx.waitForSignal` schema validation, seq-ordered `ctx.race`, `fast-check` property tests |
-| `packages/sdk` | Strongly typed `defineWorkflow` / `defineActivity` SDK and `@chronograph/sdk/pg-tx` transactional client |
-| `packages/worker` | HTTP-only worker runtime, Ed25519 token refresh, jittered long-poll, concurrency-bounded prefetch & SIGTERM drain, fail-closed shadow mocks |
-| `packages/eslint-plugin` | `chronograph/no-nondeterministic-workflow-api` AST rule for `**/*.workflow.ts` |
-| `apps/control-plane` | Fastify API, scoped Worker RPC, HA Scheduler/Reaper, Redis sliding-window rate limits + WakeupBus + SSE, OIDC + WebAuthn, Fork/Diff, static SPA host |
-| `apps/web` | Vite + React 19 + TanStack Query/Router Time-Travel Debugger, Fork modal (mocks + synthetic signals), Diff viewer, Passkey approvals, Kill-Worker UI |
-| `apps/demo-worker` | `vendor-payout` reference workflow + activities (`fetch-invoice`, `verify-sanctions`, `disburse-funds`) |
-| `apps/bench` | Reproducible B1–B5 saturation benchmark harness and Markdown report generator |
-| `infra/` | OpenTofu AWS modules (VPC, RDS, ElastiCache, Cognito, ECS), Dockerfiles, and Floci bootstrap/seed scripts |
-| `tests/` | Chaos (`SIGKILL` failover), security (cross-tenant RLS, worker scope isolation, software WebAuthn), and Playwright E2E walkthrough |
+| `packages/protocol` | Zod wire schemas that are safe to load in browsers, a pure-JS SHA-256 and SuperJSON codec, event and role constants, and a server-only `/telemetry` export for OTel and Prometheus |
+| `packages/db` | PostgreSQL 17 migrations (`001` to `007`), `FORCE RLS`, the `SECURITY DEFINER` ingress functions, and `SKIP LOCKED` repositories that follow the global lock order |
+| `packages/core` | The deterministic replayer, which drains microtasks until none are queued, plus schema validation for `ctx.waitForSignal`, `ctx.race` ordered by sequence number, and `fast-check` property tests |
+| `packages/sdk` | Typed `defineWorkflow` and `defineActivity` APIs and the `@chronograph/sdk/pg-tx` transactional client |
+| `packages/worker` | The HTTP-only worker runtime. It refreshes Ed25519 tokens, long-polls with jitter, prefetches up to a concurrency limit, drains on `SIGTERM`, and fails closed on unmocked activities in shadow mode. |
+| `packages/eslint-plugin` | The `chronograph/no-nondeterministic-workflow-api` AST rule for `**/*.workflow.ts` |
+| `apps/control-plane` | The Fastify API, scoped worker RPC, the HA scheduler and reaper, Redis sliding-window rate limits, the Redis WakeupBus and SSE, OIDC and WebAuthn, fork and diff, and static hosting for the SPA |
+| `apps/web` | The Time-Travel Debugger (Vite, React 19, TanStack Query and Router), the fork modal with mocks and synthetic signals, the diff viewer, passkey approvals, and the Kill Worker UI |
+| `apps/demo-worker` | The `vendor-payout` reference workflow and its activities (`fetch-invoice`, `verify-sanctions`, `disburse-funds`) |
+| `apps/bench` | The B1 to B5 benchmark harness and the Markdown report generator |
+| `infra/` | OpenTofu AWS modules (VPC, RDS, ElastiCache, Cognito, ECS), Dockerfiles, and the Floci bootstrap and seed scripts |
+| `tests/` | Chaos tests (`SIGKILL` failover), security tests (cross-tenant RLS, worker scope isolation, software WebAuthn), and the Playwright E2E walkthrough |
 
----
+## API reference and ADRs
 
-## Architecture Decision Records
+The [TypeScript API reference](./docs/api/README.md) is Markdown generated by TypeDoc for `@chronograph/sdk`, `@chronograph/core`, `@chronograph/protocol`, and `@chronograph/worker`. `pnpm docs:generate` rebuilds it, and `pnpm docs:check` fails on any TypeDoc warning.
 
-1. [ADR-001: Explicit Step Primitives over V8 Isolates & Webpack Bundling](./docs/adr/001-explicit-steps-over-v8-isolates.md)
-2. [ADR-002: PostgreSQL `SKIP LOCKED` & Monotonic Fencing Tokens over Dedicated Message Brokers](./docs/adr/002-skip-locked-and-fencing-over-broker.md)
-3. [ADR-003: Disjoint Copy-on-Write History Segments for Fork-from-Step-N](./docs/adr/003-disjoint-cow-fork-segments.md)
-4. [ADR-004: WebAuthn Challenge Binding to Approval Decision & Payload Hash](./docs/adr/004-webauthn-challenge-binding.md)
-5. [ADR-005: Control-Plane-Mediated Workers & `SECURITY DEFINER` Transactional App-DB Ingress](./docs/adr/005-control-plane-mediated-workers-and-tx-ingress.md)
+1. [ADR 001: Explicit durable primitives over V8 isolate sandboxes](./docs/adr/001-explicit-steps-over-v8-isolates.md)
+2. [ADR 002: PostgreSQL `SKIP LOCKED` and monotonic fencing over a message broker](./docs/adr/002-skip-locked-and-fencing-over-broker.md)
+3. [ADR 003: Disjoint copy-on-write segments for fork history](./docs/adr/003-disjoint-cow-fork-segments.md)
+4. [ADR 004: WebAuthn step-up challenges bound to the approval decision](./docs/adr/004-webauthn-challenge-binding.md)
+5. [ADR 005: Control-plane HTTP workers and `SECURITY DEFINER` transactional ingress](./docs/adr/005-control-plane-mediated-workers-and-tx-ingress.md)
 
----
-
-## Development & Test Suites
+## Development and tests
 
 ```bash
 # Build, typecheck, lint, and unit/property tests (no Docker required)
@@ -238,13 +233,13 @@ pnpm test
 # PostgreSQL 17 + Redis 7 integration & security suites (uses Testcontainers)
 pnpm test:integration
 
-# Multi-container SIGKILL chaos failover test (101 concurrent workflows)
+# Multi-container SIGKILL chaos failover test (100 concurrent workflows)
 pnpm test:chaos
 
 # End-to-end Playwright walkthrough against live Floci stack (CDP Passkey, Fork/Diff, Kill-Worker, Jaeger)
 pnpm test:e2e
 
-# Re-run benchmarks B1–B5 and regenerate docs/benchmarks.md
+# Re-run benchmarks B1 to B5 and regenerate docs/benchmarks.md
 pnpm --filter @chronograph/bench run b1
 pnpm --filter @chronograph/bench run b2:smoke
 pnpm --filter @chronograph/bench run b3

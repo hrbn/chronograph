@@ -1,29 +1,28 @@
-# ADR 005: Control-Plane-Mediated HTTP Workers & `SECURITY DEFINER` Transactional App Ingress
+# ADR 005: Control-plane HTTP workers and `SECURITY DEFINER` transactional ingress
 
-- **Status:** Accepted
-- **Date:** 2026-12-22
+Status: Accepted
+Date: 2026-12-22
 
 ## Context
 
-Two opposing forces shape how services interact with Chronograph's PostgreSQL 17 database:
-1. **Worker Least-Privilege Isolation**: Allowing horizontally scaled worker processes to connect directly to PostgreSQL grants them broad database access and scatters connection pools across fleets. A compromised worker assigned to `queue-a` (or `shadow` mode) could query `queue-b`, read other tenants' payloads, or bypass queue-mode boundaries.
-2. **Eliminating the Dual-Write Problem**: Conversely, business applications *already* hold a PostgreSQL transaction (`tx`) when mutating domain tables (e.g., `UPDATE orders SET status = 'PAID'`). Requiring an out-of-band HTTP/gRPC call to start or signal a workflow recreates the classic dual-write crash bug.
+Workers and business applications need different kinds of access to Chronograph's PostgreSQL 17 database.
+
+Workers scale horizontally. If each worker connected to PostgreSQL directly, connection pools would spread across the fleet and every worker would hold more database privilege than it needs. A compromised worker assigned to `queue-a` (or to `shadow` mode) could query `queue-b`, read other tenants' payloads, or cross queue-mode boundaries.
+
+Business applications already hold a PostgreSQL transaction (`tx`) when they update domain tables, for example with `UPDATE orders SET status = 'PAID'`. If they start or signal a workflow through a separate HTTP or gRPC call, the dual-write problem from ADR 002 comes back.
 
 ## Decision
 
-Chronograph separates these two access paths intentionally:
-
-1. **HTTP-Only Worker Fleet (`@chronograph/worker`)**:
-   - Workers have **zero `@chronograph/db` dependency** and hold **zero PostgreSQL credentials**.
-   - Workers exchange client credentials at `POST /v1/worker/auth/token` for short-lived (15-minute) `kid`-tagged Ed25519 JWTs (`jose`, `EdDSA`) scoped to `(tenant_id, namespace, queues[], queue_mode, worker_build_id)`, with env-injected dual-key JWKS rotation (`/.well-known/jwks.json`) and proactive background refresh at `<= 75%` TTL.
-   - All `claim`, `events`, `heartbeat`, `complete`, `fail`, and `release` operations flow over persistent HTTP/1.1 keep-alive (`undici`) to the Control Plane, which enforces JWT queue/mode scope and executes queries under the `chronograph_api` (`NOBYPASSRLS`) role with `FORCE ROW LEVEL SECURITY`.
-2. **Transactional App Ingress (`@chronograph/sdk/pg-tx`)**:
-   - Business applications sharing the same PostgreSQL 17 database receive `EXECUTE` privilege **only** on two `chronograph_system`-owned `SECURITY DEFINER` functions (`SET search_path = pg_catalog, chronograph`): `chronograph.start_run_v1` and `chronograph.signal_run_v1`.
-   - `start_run_v1` traps both idempotency-key and active-`workflow_id` unique violations inside a PL/pgSQL `EXCEPTION WHEN unique_violation` subtransaction so callers never suffer `25P02` aborted transactions.
-   - `signal_run_v1` inserts into lock-free `pending_signals` and attempts a non-blocking `WORKFLOW_TURN` insert without ever locking `workflow_runs` inside the caller's business transaction (backed by the scheduler's 250ms `SignalSweeper` safety net).
-   - Optional role-level tenant pinning via the admin-managed `chronograph.db_role_tenants` table (checked against `SESSION_USER` inside `start_run_v1` / `signal_run_v1`) enforces tenant boundaries for per-tenant application DB roles.
+1. Workers (`@chronograph/worker`) reach Chronograph only over HTTP. The package doesn't depend on `@chronograph/db`, and workers hold no PostgreSQL credentials.
+2. A worker exchanges client credentials at `POST /v1/worker/auth/token` for an Ed25519 JWT (`jose`, `EdDSA`). The token carries a `kid`, expires after 15 minutes, and is scoped to `(tenant_id, namespace, queues[], queue_mode, worker_build_id)`. Signing keys rotate through a JWKS that holds 2 keys loaded from environment variables (`/.well-known/jwks.json`). Workers refresh the token in the background before 75% of its TTL has passed.
+3. Workers send all `claim`, `events`, `heartbeat`, `complete`, `fail`, and `release` calls to the control plane over persistent HTTP/1.1 keep-alive connections (`undici`). The control plane enforces the queue and mode scope in the JWT. It runs queries as the `chronograph_api` role, which has `NOBYPASSRLS`, with `FORCE ROW LEVEL SECURITY` on the tables.
+4. Business applications that use the same PostgreSQL 17 database get `EXECUTE` on only 2 functions, `chronograph.start_run_v1` and `chronograph.signal_run_v1`. Both are `SECURITY DEFINER` functions owned by `chronograph_system` with `SET search_path = pg_catalog, chronograph`. `@chronograph/sdk/pg-tx` exposes them to applications.
+5. `start_run_v1` catches unique violations on idempotency keys and on active `workflow_id` values in a PL/pgSQL `EXCEPTION WHEN unique_violation` subtransaction. The caller's transaction never aborts with `25P02`.
+6. `signal_run_v1` inserts into the lock-free `pending_signals` table and tries a `WORKFLOW_TURN` insert that doesn't block. It doesn't lock `workflow_runs` inside the caller's transaction. If the turn isn't inserted right away, the scheduler's `SignalSweeper` picks up the pending signal within 250ms.
+7. Applications that use a database role per tenant can map roles to tenants in `chronograph.db_role_tenants`, which admins manage. `start_run_v1` and `signal_run_v1` check `SESSION_USER` against that table.
 
 ## Consequences
 
-- **Pros**: Eliminates application dual-writes with true single-commit ACID consistency (`startWorkflowInTx` / `signalWorkflowInTx`), centralizes PostgreSQL connection pooling in the Control Plane, and guarantees zero DB credential exposure on worker fleets.
-- **Cons**: Worker RPC incurs one local HTTP hop per claim/commit (measured explicitly against direct-PostgreSQL in [benchmarks.md](../benchmarks.md) B1); `start_run_v1` / `signal_run_v1` signatures require additive versioned (`_v1`, `_v2`) schema evolution.
+Business applications start and signal workflows (`startWorkflowInTx` and `signalWorkflowInTx`) in the same ACID commit as their domain writes. All PostgreSQL connection pooling is in the control plane.
+
+Each worker claim and commit adds one local HTTP hop. [benchmarks.md](../benchmarks.md) B1 measures that cost against direct PostgreSQL access. Any change to `start_run_v1` or `signal_run_v1` needs a new versioned function (`_v1`, `_v2`).
