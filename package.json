@@ -1,0 +1,46 @@
+{
+  "name": "chronograph",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.29.0",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build": "turbo run build",
+    "typecheck": "turbo run typecheck",
+    "lint": "eslint .",
+    "test": "vitest run --project unit",
+    "test:coverage:core": "vitest run --project unit --coverage --coverage.include='packages/core/src/**' --coverage.thresholds.branches=85",
+    "test:coverage:db": "vitest run --project integration --coverage --coverage.include='packages/db/src/**' --coverage.thresholds.branches=85",
+    "test:integration": "vitest run --project integration",
+    "test:chaos": "vitest run --project chaos",
+    "test:e2e": "playwright test --config tests/e2e/playwright.config.ts"
+  },
+  "devDependencies": {
+    "@aws-sdk/client-cognito-identity-provider": "^3.777.0",
+    "@chronograph/control-plane": "workspace:*",
+    "@chronograph/db": "workspace:*",
+    "@chronograph/eslint-plugin": "workspace:*",
+    "@chronograph/protocol": "workspace:*",
+    "@chronograph/sdk": "workspace:*",
+    "@chronograph/worker": "workspace:*",
+    "@eslint/js": "^9.22.0",
+    "@playwright/test": "^1.51.0",
+    "@simplewebauthn/server": "^13.1.1",
+    "@testcontainers/postgresql": "^10.22.0",
+    "@testcontainers/redis": "^10.22.0",
+    "@types/node": "^22.13.10",
+    "@types/pg": "^8.11.11",
+    "@vitest/coverage-v8": "^3.0.8",
+    "eslint": "^9.22.0",
+    "jose": "^6.0.10",
+    "pg": "^8.14.1",
+    "tsx": "^4.19.3",
+    "turbo": "^2.4.4",
+    "typescript": "^5.8.2",
+    "typescript-eslint": "^8.26.1",
+    "vitest": "^3.0.8",
+    "zod": "^4.0.0"
+  }
+}
