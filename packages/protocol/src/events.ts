@@ -55,7 +55,7 @@ export interface OverrideMeta {
   reason?: string;
 }
 
-interface BaseWorkflowEvent<TType extends string, TPayload> {
+export interface BaseWorkflowEvent<TType extends string, TPayload> {
   runId: string;
   seq: number;
   tenantId: string;
