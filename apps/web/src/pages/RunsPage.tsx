@@ -150,7 +150,7 @@ export function RunsPage() {
                       <Link to="/runs/$runId" params={{ runId: run.id }}>
                         <strong className="mono">{run.workflowName}</strong>
                       </Link>
-                      <div className="mono muted" style={{ fontSize: 11 }}>
+                      <div className="mono muted" style={{ fontSize: 12 }}>
                         {run.workflowId} · {run.id.slice(0, 8)}
                       </div>
                     </td>

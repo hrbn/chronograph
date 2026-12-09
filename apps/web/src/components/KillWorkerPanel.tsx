@@ -93,24 +93,14 @@ export function KillWorkerPanel() {
       )}
 
       {data?.enabled && data.workers.length > 0 && (
-        <div className="stack" style={{ gap: 8 }}>
+        <div className="worker-list">
           {data.workers.map((w) => (
-            <div
-              key={w.taskArn}
-              className="row"
-              style={{
-                justifyContent: "space-between",
-                padding: "10px 12px",
-                borderRadius: 8,
-                border: "1px solid var(--border)",
-                background: "var(--bg)",
-              }}
-            >
+            <div key={w.taskArn} className="row worker-row">
               <div>
                 <div className="mono" style={{ fontWeight: 600 }}>
                   {w.taskId}
                 </div>
-                <div className="muted" style={{ fontSize: 11 }}>
+                <div className="muted" style={{ fontSize: 12 }}>
                   {w.containerName} · {w.lastStatus} · active leases:{" "}
                   <strong className="mono">{w.activeLeaseCount}</strong>
                 </div>

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   createRootRoute,
@@ -94,6 +94,129 @@ function LoginGate({ onLoggedIn }: { onLoggedIn: () => void }) {
   );
 }
 
+function AccountMenu({
+  email,
+  roles,
+  onSignOut,
+}: {
+  email: string;
+  roles: string[];
+  onSignOut: () => Promise<void>;
+}) {
+  const [open, setOpen] = useState(false);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setOpen(false);
+        triggerRef.current?.focus();
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open]);
+
+  const initial = (email.trim()[0] ?? "?").toUpperCase();
+
+  return (
+    <div className="account-menu-wrap" ref={menuRef}>
+      <button
+        ref={triggerRef}
+        type="button"
+        className={`account-trigger ${open ? "open" : ""}`}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <span className="account-avatar" aria-hidden="true">
+          {initial}
+        </span>
+        <span className="mono">{email}</span>
+        <svg
+          className="account-chevron"
+          width="14"
+          height="14"
+          viewBox="0 0 16 16"
+          fill="none"
+          aria-hidden="true"
+        >
+          <path
+            d="M4 6.25L8 10.25L12 6.25"
+            stroke="currentColor"
+            strokeWidth="1.6"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
+      </button>
+
+      {open && (
+        <div className="account-dropdown" role="menu" aria-label="Account menu">
+          <div className="account-dropdown-section">
+            <div className="account-dropdown-label">Signed in as</div>
+            <div className="mono account-dropdown-email">{email}</div>
+            {roles.length > 0 && (
+              <>
+                <div className="account-dropdown-label" style={{ marginTop: 12 }}>
+                  Roles
+                </div>
+                <div className="account-roles">
+                  {roles.map((r) => (
+                    <span key={r} className="badge badge-neutral">
+                      {r}
+                    </span>
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
+          <div className="account-dropdown-divider" />
+          <div className="account-dropdown-actions">
+            <button
+              type="button"
+              role="menuitem"
+              className="account-menu-item account-menu-item-danger"
+              onClick={() => {
+                setOpen(false);
+                void onSignOut();
+              }}
+            >
+              <svg
+                width="14"
+                height="14"
+                viewBox="0 0 16 16"
+                fill="none"
+                aria-hidden="true"
+              >
+                <path
+                  d="M6.5 2.5H3.5C2.95 2.5 2.5 2.95 2.5 3.5V12.5C2.5 13.05 2.95 13.5 3.5 13.5H6.5M10.5 11.25L13.75 8L10.5 4.75M13.5 8H6"
+                  stroke="currentColor"
+                  strokeWidth="1.5"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+              <span>Sign out</span>
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function RootLayout() {
   const qc = useQueryClient();
   const meQuery = useQuery({
@@ -144,26 +267,14 @@ function RootLayout() {
           </nav>
         </div>
 
-        <div className="row">
-          <span className="mono muted" style={{ fontSize: 12 }}>
-            {me.email}
-          </span>
-          {me.roles.map((r) => (
-            <span key={r} className="badge badge-neutral">
-              {r}
-            </span>
-          ))}
-          <button
-            type="button"
-            className="btn"
-            onClick={async () => {
-              await api.logout();
-              void qc.invalidateQueries({ queryKey: ["auth-me"] });
-            }}
-          >
-            Sign out
-          </button>
-        </div>
+        <AccountMenu
+          email={me.email}
+          roles={me.roles}
+          onSignOut={async () => {
+            await api.logout();
+            void qc.invalidateQueries({ queryKey: ["auth-me"] });
+          }}
+        />
       </header>
 
       <main className="main-container">

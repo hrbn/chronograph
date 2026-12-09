@@ -133,7 +133,7 @@ export function ApprovalsPage() {
 
           <pre className="code-block">{JSON.stringify(appr.payload, null, 2)}</pre>
 
-          <div className="muted mono" style={{ fontSize: 11 }}>
+          <div className="muted mono" style={{ fontSize: 12 }}>
             RFC 8785 Payload SHA-256: {appr.payloadDigestHex}
           </div>
 
