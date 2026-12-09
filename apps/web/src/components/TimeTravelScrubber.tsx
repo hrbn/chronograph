@@ -132,7 +132,7 @@ export function TimeTravelScrubber({
                     {ev.eventType}
                   </span>
                   <div className="stack" style={{ gap: 4 }}>
-                    <span className="mono muted" style={{ fontSize: 11 }}>
+                    <span className="mono muted" style={{ fontSize: 12 }}>
                       {ev.commandId ?? "—"}
                       {ev.workerBuildId ? ` · build=${ev.workerBuildId}` : ""}
                     </span>
