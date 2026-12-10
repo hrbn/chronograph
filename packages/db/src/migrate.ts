@@ -20,8 +20,14 @@ async function reconcileMigratorRoleAndOwnership(client: pg.PoolClient): Promise
     BEGIN
       IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'chronograph_migrator') THEN
         ALTER ROLE chronograph_migrator NOLOGIN PASSWORD NULL;
+        IF current_user <> 'chronograph_migrator' THEN
+          EXECUTE format('GRANT chronograph_migrator TO %I', current_user);
+        END IF;
         IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'chronograph_system') THEN
           GRANT chronograph_system TO chronograph_migrator;
+          IF current_user <> 'chronograph_system' THEN
+            EXECUTE format('GRANT chronograph_system TO %I', current_user);
+          END IF;
         END IF;
         IF EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'chronograph') THEN
           ALTER SCHEMA chronograph OWNER TO chronograph_migrator;
