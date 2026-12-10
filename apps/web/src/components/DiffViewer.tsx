@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { api } from "../api/client";
 import { decodeEventPayload, safeJsonStringify } from "../lib/decodePayload";
+import { formatDiffStatus, formatRunStatus } from "../lib/format";
 
 export function DiffViewer({
   leftRunId,
@@ -24,14 +25,14 @@ export function DiffViewer({
         <div>
           <h3 className="card-title">Side-by-Side Execution Diff</h3>
           <div className="muted mono" style={{ fontSize: 12 }}>
-            Left: {data.leftRun.id.slice(0, 8)} ({data.leftRun.status}) vs Right:{" "}
-            {data.rightRun.id.slice(0, 8)} ({data.rightRun.status})
+            Left: {data.leftRun.id.slice(0, 8)} ({formatRunStatus(data.leftRun.status)}) vs Right:{" "}
+            {data.rightRun.id.slice(0, 8)} ({formatRunStatus(data.rightRun.status)})
           </div>
         </div>
         <div className="row">
-          <span className="badge badge-suspended">DIVERGED</span>
-          <span className="badge badge-failed">LEFT ONLY</span>
-          <span className="badge badge-live">RIGHT ONLY</span>
+          <span className="badge badge-suspended">Diverged</span>
+          <span className="badge badge-failed">Left Only</span>
+          <span className="badge badge-success">Right Only</span>
         </div>
       </div>
 
@@ -58,11 +59,11 @@ export function DiffViewer({
                     : entry.status === "LEFT_ONLY"
                       ? "badge-failed"
                       : entry.status === "RIGHT_ONLY"
-                        ? "badge-live"
+                        ? "badge-success"
                         : "badge-neutral"
                 }`}
               >
-                {entry.status}
+                {formatDiffStatus(entry.status)}
               </span>
             </div>
 

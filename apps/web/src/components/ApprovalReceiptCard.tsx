@@ -1,5 +1,7 @@
 import { useState } from "react";
 import type { WebAuthnReceipt } from "@chronograph/protocol";
+import { formatApprovalStatus, middleTruncate } from "../lib/format";
+import { CopyButton } from "./CopyButton";
 
 export function ApprovalReceiptCard({
   receipt,
@@ -25,11 +27,11 @@ export function ApprovalReceiptCard({
     <div className="card" style={{ borderColor: "rgba(34, 197, 94, 0.45)", background: "#0d1613" }}>
       <div className="card-header">
         <div className="row">
-          <span className="badge badge-live">WebAuthn Passkey Verified</span>
+          <span className="badge badge-success">WebAuthn Passkey Verified</span>
           <span
-            className={`badge ${receipt.decision === "APPROVED" ? "badge-live" : "badge-failed"}`}
+            className={`badge ${receipt.decision === "APPROVED" ? "badge-success" : "badge-failed"}`}
           >
-            {receipt.decision}
+            {formatApprovalStatus(receipt.decision)}
           </span>
         </div>
         <button
@@ -56,8 +58,9 @@ export function ApprovalReceiptCard({
         </div>
         <div>
           <div className="muted">Bound Payload SHA-256 Digest (RFC 8785)</div>
-          <div className="mono" style={{ wordBreak: "break-all" }}>
-            {receipt.payloadDigest}
+          <div className="row mono" style={{ gap: 4 }}>
+            <span title={receipt.payloadDigest}>{middleTruncate(receipt.payloadDigest, 14, 10)}</span>
+            <CopyButton value={receipt.payloadDigest} label="Copy SHA-256 digest" />
           </div>
         </div>
         <div>
