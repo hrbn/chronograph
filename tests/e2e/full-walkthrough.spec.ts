@@ -34,9 +34,9 @@ test.describe("Chronograph Full-Stack Floci Walkthrough (OIDC, Passkey, Fork-fro
     await expect(page.getByText(/Passkey enrolled successfully/i)).toBeVisible();
 
     // 4. Start a high-value vendor-payout workflow ($1,500 -> triggers Passkey Approval Gate)
-    await page.getByRole("link", { name: "Runs & Chaos" }).click();
-    await page.getByRole("button", { name: /Preset: Passkey Payout/i }).click();
-    await page.getByRole("button", { name: "Start Workflow Run" }).click();
+    await page.getByRole("link", { name: "Run Explorer", exact: true }).click();
+    await page.getByRole("button", { name: /Passkey Payout/i }).click();
+    await page.getByRole("button", { name: "Run Workflow" }).click();
 
     // Wait for run detail page and SUSPENDED status (waiting on finance-payout-approval)
     await expect(page).toHaveURL(/\/runs\/[0-9a-f-]+/);
@@ -58,9 +58,9 @@ test.describe("Chronograph Full-Stack Floci Walkthrough (OIDC, Passkey, Fork-fro
     await expect(page.getByText(/Bound Payload SHA-256 Digest/i)).toBeVisible();
 
     // 7. Start a malformed-IBAN workflow that fails deterministically on step 4 (disburse-funds)
-    await page.getByRole("link", { name: "Runs & Chaos" }).click();
-    await page.getByRole("button", { name: /Preset: Step-4 Failure/i }).click();
-    await page.getByRole("button", { name: "Start Workflow Run" }).click();
+    await page.getByRole("link", { name: "Run Explorer", exact: true }).click();
+    await page.getByRole("button", { name: /Step-4 Failure/i }).click();
+    await page.getByRole("button", { name: "Run Workflow" }).click();
     await expect(page).toHaveURL(/\/runs\/[0-9a-f-]+/);
     const failedRunUrl = page.url();
     const failedRunId = failedRunUrl.split("/runs/")[1]!;
@@ -81,13 +81,13 @@ test.describe("Chronograph Full-Stack Floci Walkthrough (OIDC, Passkey, Fork-fro
 
     // 9. Assert the shadow fork completes successfully while original history remains FAILED
     await expect(page).toHaveURL(/\/runs\/[0-9a-f-]+/);
-    await expect(page.getByText(/SHADOW FORK/)).toBeVisible();
+    await expect(page.getByText(/Shadow Fork/i)).toBeVisible();
     await expect(page.getByText("WORKFLOW_COMPLETED")).toBeVisible({ timeout: 25_000 });
 
-    // Open side-by-side Diff Viewer against parent and confirm DIVERGED highlights
+    // Open side-by-side Diff Viewer against parent and confirm Diverged highlights
     await page.getByRole("button", { name: "Compare vs Parent" }).click();
     await expect(page.getByText("Side-by-Side Execution Diff")).toBeVisible();
-    await expect(page.getByText("DIVERGED").first()).toBeVisible();
+    await expect(page.getByText("Diverged").first()).toBeVisible();
 
     // Verify original failed run is untouched (still FAILED)
     const origCheck = await page.request.get(`/v1/runs/${failedRunId}`);
@@ -95,11 +95,12 @@ test.describe("Chronograph Full-Stack Floci Walkthrough (OIDC, Passkey, Fork-fro
     const origRun = (await origCheck.json()) as { status: string };
     expect(origRun.status).toBe("FAILED");
 
-    // 10. Trigger ECS Kill Worker from the UI panel and confirm surviving/replacement worker takes over a fresh run
-    await page.getByRole("link", { name: "Runs & Chaos" }).click();
+    // 10. Trigger ECS Kill Worker from the Workers tab (with confirmation) and confirm surviving/replacement worker takes over a fresh run
+    await page.getByRole("link", { name: "Workers", exact: true }).click();
     const killBtn = page.getByRole("button", { name: "Kill Worker" }).first();
     await expect(killBtn).toBeVisible({ timeout: 20_000 });
     await killBtn.click();
+    await page.getByRole("button", { name: "Confirm Kill" }).click();
     await expect(page.getByText(/Sent ECS.*StopTask/i)).toBeVisible();
     await expect(page.getByText(/Replacement worker|surviving worker/i)).toBeVisible({
       timeout: 20_000,

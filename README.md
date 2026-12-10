@@ -92,7 +92,7 @@ All seeded demo accounts use the password `DemoPassword123!`.
 
 #### Stop a worker mid-run
 
-On the Runs & Chaos page, open the "Live Chaos: Kill ECS Worker" panel and click Kill Worker, which calls Floci ECS `StopTask`. The panel shows active leases as a surviving or replacement worker takes over the stopped worker's tasks. No side effect runs twice.
+On the Run Explorer page, find the "ECS Workers" panel and click Kill Worker, which calls Floci ECS `StopTask`. The panel shows active leases as a surviving or replacement worker takes over the stopped worker's tasks. No side effect runs twice.
 
 #### View traces
 
