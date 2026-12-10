@@ -10,4 +10,4 @@
 type QueueMode = "live" | "shadow";
 ```
 
-Defined in: [events.ts:18](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/events.ts#L18)
+Defined in: [events.ts:18](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/events.ts#L18)

@@ -6,7 +6,7 @@
 
 # Interface: SqlExecutor
 
-Defined in: [sdk/src/pg-tx.ts:14](https://github.com/hrbn/workflow-engine/blob/main/packages/sdk/src/pg-tx.ts#L14)
+Defined in: [sdk/src/pg-tx.ts:14](https://github.com/hrbn/chronograph/blob/main/packages/sdk/src/pg-tx.ts#L14)
 
 Minimal driver-agnostic SQL transaction executor interface.
 Compatible with node-postgres (`pg.PoolClient`), Kysely transactions, Drizzle, etc.
@@ -21,7 +21,7 @@ query<T>(sql, params?): Promise<{
 }>;
 ```
 
-Defined in: [sdk/src/pg-tx.ts:15](https://github.com/hrbn/workflow-engine/blob/main/packages/sdk/src/pg-tx.ts#L15)
+Defined in: [sdk/src/pg-tx.ts:15](https://github.com/hrbn/chronograph/blob/main/packages/sdk/src/pg-tx.ts#L15)
 
 #### Type Parameters
 

@@ -10,4 +10,4 @@
 type WorkerTokenRequest = z.infer<typeof WorkerTokenRequestSchema>;
 ```
 
-Defined in: [rpc.ts:229](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/rpc.ts#L229)
+Defined in: [rpc.ts:229](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/rpc.ts#L229)

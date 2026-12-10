@@ -10,7 +10,7 @@
 function buildApprovalChallenge(input): string;
 ```
 
-Defined in: [codec.ts:381](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/codec.ts#L381)
+Defined in: [codec.ts:381](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/codec.ts#L381)
 
 ## Parameters
 

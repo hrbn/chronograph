@@ -13,6 +13,7 @@
     "excludeInternal": true,
     "excludeExternals": true,
     "gitRevision": "main",
+    "sourceLinkTemplate": "https://github.com/hrbn/chronograph/blob/{gitRevision}/{path}#L{line}",
     "sort": ["source-order"],
     "validation": {
       "notExported": true,

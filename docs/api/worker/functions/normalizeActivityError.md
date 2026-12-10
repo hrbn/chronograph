@@ -10,7 +10,7 @@
 function normalizeActivityError(err): object;
 ```
 
-Defined in: [worker/src/activity-runner.ts:40](https://github.com/hrbn/workflow-engine/blob/main/packages/worker/src/activity-runner.ts#L40)
+Defined in: [worker/src/activity-runner.ts:40](https://github.com/hrbn/chronograph/blob/main/packages/worker/src/activity-runner.ts#L40)
 
 ## Parameters
 

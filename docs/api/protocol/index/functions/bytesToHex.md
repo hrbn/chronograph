@@ -10,7 +10,7 @@
 function bytesToHex(bytes): string;
 ```
 
-Defined in: [codec.ts:331](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/codec.ts#L331)
+Defined in: [codec.ts:331](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/codec.ts#L331)
 
 ## Parameters
 

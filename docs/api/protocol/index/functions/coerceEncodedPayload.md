@@ -10,7 +10,7 @@
 function coerceEncodedPayload(value, maxUtf8Bytes?): EncodedPayload;
 ```
 
-Defined in: [codec.ts:216](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/codec.ts#L216)
+Defined in: [codec.ts:216](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/codec.ts#L216)
 
 ## Parameters
 

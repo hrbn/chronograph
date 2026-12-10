@@ -6,7 +6,7 @@
 
 # Interface: PayloadCodec
 
-Defined in: [codec.ts:31](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/codec.ts#L31)
+Defined in: [codec.ts:31](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/codec.ts#L31)
 
 ## Methods
 
@@ -16,7 +16,7 @@ Defined in: [codec.ts:31](https://github.com/hrbn/workflow-engine/blob/main/pack
 encode(value): EncodedPayload;
 ```
 
-Defined in: [codec.ts:32](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/codec.ts#L32)
+Defined in: [codec.ts:32](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/codec.ts#L32)
 
 #### Parameters
 
@@ -36,7 +36,7 @@ Defined in: [codec.ts:32](https://github.com/hrbn/workflow-engine/blob/main/pack
 decode<T>(encoded): T;
 ```
 
-Defined in: [codec.ts:33](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/codec.ts#L33)
+Defined in: [codec.ts:33](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/codec.ts#L33)
 
 #### Type Parameters
 

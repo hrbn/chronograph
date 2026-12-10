@@ -6,7 +6,7 @@
 
 # Interface: WorkflowContext
 
-Defined in: [workflow.ts:53](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/workflow.ts#L53)
+Defined in: [workflow.ts:53](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/workflow.ts#L53)
 
 ## Methods
 
@@ -20,7 +20,7 @@ activity<TInput, TOutput>(
 ): Promise<TOutput>;
 ```
 
-Defined in: [workflow.ts:54](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/workflow.ts#L54)
+Defined in: [workflow.ts:54](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/workflow.ts#L54)
 
 #### Type Parameters
 
@@ -49,7 +49,7 @@ Defined in: [workflow.ts:54](https://github.com/hrbn/workflow-engine/blob/main/p
 sleep(key, duration): Promise<void>;
 ```
 
-Defined in: [workflow.ts:60](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/workflow.ts#L60)
+Defined in: [workflow.ts:60](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/workflow.ts#L60)
 
 #### Parameters
 
@@ -76,7 +76,7 @@ waitForSignal<TPayload>(
 ): Promise<TPayload>;
 ```
 
-Defined in: [workflow.ts:62](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/workflow.ts#L62)
+Defined in: [workflow.ts:62](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/workflow.ts#L62)
 
 ##### Type Parameters
 
@@ -102,7 +102,7 @@ Defined in: [workflow.ts:62](https://github.com/hrbn/workflow-engine/blob/main/p
 waitForSignal<TPayload>(signalName, opts?): Promise<TPayload>;
 ```
 
-Defined in: [workflow.ts:67](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/workflow.ts#L67)
+Defined in: [workflow.ts:67](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/workflow.ts#L67)
 
 ##### Type Parameters
 
@@ -129,7 +129,7 @@ Defined in: [workflow.ts:67](https://github.com/hrbn/workflow-engine/blob/main/p
 waitForApproval(key, opts): Promise<ApprovalResult>;
 ```
 
-Defined in: [workflow.ts:72](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/workflow.ts#L72)
+Defined in: [workflow.ts:72](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/workflow.ts#L72)
 
 #### Parameters
 
@@ -150,7 +150,7 @@ Defined in: [workflow.ts:72](https://github.com/hrbn/workflow-engine/blob/main/p
 now(): Promise<Date>;
 ```
 
-Defined in: [workflow.ts:74](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/workflow.ts#L74)
+Defined in: [workflow.ts:74](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/workflow.ts#L74)
 
 #### Returns
 
@@ -164,7 +164,7 @@ Defined in: [workflow.ts:74](https://github.com/hrbn/workflow-engine/blob/main/p
 randomUuid(): Promise<string>;
 ```
 
-Defined in: [workflow.ts:76](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/workflow.ts#L76)
+Defined in: [workflow.ts:76](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/workflow.ts#L76)
 
 #### Returns
 
@@ -178,7 +178,7 @@ Defined in: [workflow.ts:76](https://github.com/hrbn/workflow-engine/blob/main/p
 patched(patchId): Promise<boolean>;
 ```
 
-Defined in: [workflow.ts:78](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/workflow.ts#L78)
+Defined in: [workflow.ts:78](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/workflow.ts#L78)
 
 #### Parameters
 
@@ -198,7 +198,7 @@ Defined in: [workflow.ts:78](https://github.com/hrbn/workflow-engine/blob/main/p
 continueAsNew(nextInput): Promise<never>;
 ```
 
-Defined in: [workflow.ts:80](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/workflow.ts#L80)
+Defined in: [workflow.ts:80](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/workflow.ts#L80)
 
 #### Parameters
 
@@ -218,7 +218,7 @@ Defined in: [workflow.ts:80](https://github.com/hrbn/workflow-engine/blob/main/p
 all<T>(branches): Promise<{ [K in string | number | symbol]: Awaited<ReturnType<T[K]>> }>;
 ```
 
-Defined in: [workflow.ts:82](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/workflow.ts#L82)
+Defined in: [workflow.ts:82](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/workflow.ts#L82)
 
 #### Type Parameters
 
@@ -244,7 +244,7 @@ Defined in: [workflow.ts:82](https://github.com/hrbn/workflow-engine/blob/main/p
 race<T>(branches): Promise<{ [K in string | number | symbol]: { winner: K; value: Awaited<ReturnType<T[K]>> } }[keyof T]>;
 ```
 
-Defined in: [workflow.ts:86](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/workflow.ts#L86)
+Defined in: [workflow.ts:86](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/workflow.ts#L86)
 
 #### Type Parameters
 

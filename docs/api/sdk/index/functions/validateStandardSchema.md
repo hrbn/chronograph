@@ -14,7 +14,7 @@ function validateStandardSchema<T>(
 ): Promise<T>;
 ```
 
-Defined in: [sdk/src/define.ts:80](https://github.com/hrbn/workflow-engine/blob/main/packages/sdk/src/define.ts#L80)
+Defined in: [sdk/src/define.ts:80](https://github.com/hrbn/chronograph/blob/main/packages/sdk/src/define.ts#L80)
 
 ## Type Parameters
 

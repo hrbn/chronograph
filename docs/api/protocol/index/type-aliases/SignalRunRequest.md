@@ -10,4 +10,4 @@
 type SignalRunRequest = z.infer<typeof SignalRunRequestSchema>;
 ```
 
-Defined in: [rpc.ts:257](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/rpc.ts#L257)
+Defined in: [rpc.ts:257](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/rpc.ts#L257)

@@ -6,7 +6,7 @@
 
 # Class: CommandIdScope
 
-Defined in: [core/src/command-id.ts:3](https://github.com/hrbn/workflow-engine/blob/main/packages/core/src/command-id.ts#L3)
+Defined in: [core/src/command-id.ts:3](https://github.com/hrbn/chronograph/blob/main/packages/core/src/command-id.ts#L3)
 
 ## Constructors
 
@@ -16,7 +16,7 @@ Defined in: [core/src/command-id.ts:3](https://github.com/hrbn/workflow-engine/b
 new CommandIdScope(path?): CommandIdScope;
 ```
 
-Defined in: [core/src/command-id.ts:7](https://github.com/hrbn/workflow-engine/blob/main/packages/core/src/command-id.ts#L7)
+Defined in: [core/src/command-id.ts:7](https://github.com/hrbn/chronograph/blob/main/packages/core/src/command-id.ts#L7)
 
 #### Parameters
 
@@ -32,7 +32,7 @@ Defined in: [core/src/command-id.ts:7](https://github.com/hrbn/workflow-engine/b
 
 | Property | Modifier | Type | Defined in |
 | ------ | ------ | ------ | ------ |
-| <a id="property-path"></a> `path` | `readonly` | `string` | [core/src/command-id.ts:4](https://github.com/hrbn/workflow-engine/blob/main/packages/core/src/command-id.ts#L4) |
+| <a id="property-path"></a> `path` | `readonly` | `string` | [core/src/command-id.ts:4](https://github.com/hrbn/chronograph/blob/main/packages/core/src/command-id.ts#L4) |
 
 ## Methods
 
@@ -42,7 +42,7 @@ Defined in: [core/src/command-id.ts:7](https://github.com/hrbn/workflow-engine/b
 next(kind, label?): string;
 ```
 
-Defined in: [core/src/command-id.ts:11](https://github.com/hrbn/workflow-engine/blob/main/packages/core/src/command-id.ts#L11)
+Defined in: [core/src/command-id.ts:11](https://github.com/hrbn/chronograph/blob/main/packages/core/src/command-id.ts#L11)
 
 #### Parameters
 
@@ -63,7 +63,7 @@ Defined in: [core/src/command-id.ts:11](https://github.com/hrbn/workflow-engine/
 patchId(patchName): string;
 ```
 
-Defined in: [core/src/command-id.ts:17](https://github.com/hrbn/workflow-engine/blob/main/packages/core/src/command-id.ts#L17)
+Defined in: [core/src/command-id.ts:17](https://github.com/hrbn/chronograph/blob/main/packages/core/src/command-id.ts#L17)
 
 #### Parameters
 
@@ -87,7 +87,7 @@ child(
 ): CommandIdScope;
 ```
 
-Defined in: [core/src/command-id.ts:22](https://github.com/hrbn/workflow-engine/blob/main/packages/core/src/command-id.ts#L22)
+Defined in: [core/src/command-id.ts:22](https://github.com/hrbn/chronograph/blob/main/packages/core/src/command-id.ts#L22)
 
 #### Parameters
 
@@ -109,7 +109,7 @@ Defined in: [core/src/command-id.ts:22](https://github.com/hrbn/workflow-engine/
 nextCombinatorIndex(combinator): number;
 ```
 
-Defined in: [core/src/command-id.ts:26](https://github.com/hrbn/workflow-engine/blob/main/packages/core/src/command-id.ts#L26)
+Defined in: [core/src/command-id.ts:26](https://github.com/hrbn/chronograph/blob/main/packages/core/src/command-id.ts#L26)
 
 #### Parameters
 

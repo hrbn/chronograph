@@ -15,4 +15,4 @@ const EncodedPayloadSchema: ZodObject<{
 }, $strip>;
 ```
 
-Defined in: [rpc.ts:20](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/rpc.ts#L20)
+Defined in: [rpc.ts:20](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/rpc.ts#L20)

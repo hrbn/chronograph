@@ -10,4 +10,4 @@
 type CompleteTaskRequest = z.infer<typeof CompleteTaskRequestSchema>;
 ```
 
-Defined in: [rpc.ts:206](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/rpc.ts#L206)
+Defined in: [rpc.ts:206](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/rpc.ts#L206)

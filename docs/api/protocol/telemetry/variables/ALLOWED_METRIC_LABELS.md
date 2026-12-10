@@ -16,4 +16,4 @@ const ALLOWED_METRIC_LABELS: Set<
 | "phase">;
 ```
 
-Defined in: [telemetry/metrics.ts:3](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/telemetry/metrics.ts#L3)
+Defined in: [telemetry/metrics.ts:3](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/telemetry/metrics.ts#L3)

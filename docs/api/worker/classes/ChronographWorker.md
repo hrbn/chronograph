@@ -6,7 +6,7 @@
 
 # Class: ChronographWorker
 
-Defined in: [worker/src/worker.ts:40](https://github.com/hrbn/workflow-engine/blob/main/packages/worker/src/worker.ts#L40)
+Defined in: [worker/src/worker.ts:40](https://github.com/hrbn/chronograph/blob/main/packages/worker/src/worker.ts#L40)
 
 ## Constructors
 
@@ -16,7 +16,7 @@ Defined in: [worker/src/worker.ts:40](https://github.com/hrbn/workflow-engine/bl
 new ChronographWorker(opts): ChronographWorker;
 ```
 
-Defined in: [worker/src/worker.ts:63](https://github.com/hrbn/workflow-engine/blob/main/packages/worker/src/worker.ts#L63)
+Defined in: [worker/src/worker.ts:63](https://github.com/hrbn/chronograph/blob/main/packages/worker/src/worker.ts#L63)
 
 #### Parameters
 
@@ -36,7 +36,7 @@ Defined in: [worker/src/worker.ts:63](https://github.com/hrbn/workflow-engine/bl
 start(): void;
 ```
 
-Defined in: [worker/src/worker.ts:86](https://github.com/hrbn/workflow-engine/blob/main/packages/worker/src/worker.ts#L86)
+Defined in: [worker/src/worker.ts:86](https://github.com/hrbn/chronograph/blob/main/packages/worker/src/worker.ts#L86)
 
 #### Returns
 
@@ -50,7 +50,7 @@ Defined in: [worker/src/worker.ts:86](https://github.com/hrbn/workflow-engine/bl
 stop(): Promise<void>;
 ```
 
-Defined in: [worker/src/worker.ts:99](https://github.com/hrbn/workflow-engine/blob/main/packages/worker/src/worker.ts#L99)
+Defined in: [worker/src/worker.ts:99](https://github.com/hrbn/chronograph/blob/main/packages/worker/src/worker.ts#L99)
 
 #### Returns
 

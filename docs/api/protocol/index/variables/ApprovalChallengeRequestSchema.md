@@ -15,4 +15,4 @@ const ApprovalChallengeRequestSchema: ZodObject<{
 }, $strip>;
 ```
 
-Defined in: [rpc.ts:295](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/rpc.ts#L295)
+Defined in: [rpc.ts:295](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/rpc.ts#L295)
