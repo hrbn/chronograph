@@ -37,4 +37,4 @@ type ReplayTurnResult =
 };
 ```
 
-Defined in: [core/src/replayer.ts:30](https://github.com/hrbn/workflow-engine/blob/main/packages/core/src/replayer.ts#L30)
+Defined in: [core/src/replayer.ts:30](https://github.com/hrbn/chronograph/blob/main/packages/core/src/replayer.ts#L30)

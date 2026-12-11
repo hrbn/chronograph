@@ -6,7 +6,7 @@
 
 # Interface: WorkerAuthProvider
 
-Defined in: [worker/src/transport.ts:34](https://github.com/hrbn/workflow-engine/blob/main/packages/worker/src/transport.ts#L34)
+Defined in: [worker/src/transport.ts:34](https://github.com/hrbn/chronograph/blob/main/packages/worker/src/transport.ts#L34)
 
 ## Methods
 
@@ -16,7 +16,7 @@ Defined in: [worker/src/transport.ts:34](https://github.com/hrbn/workflow-engine
 getHeaders(): Promise<Record<string, string>>;
 ```
 
-Defined in: [worker/src/transport.ts:35](https://github.com/hrbn/workflow-engine/blob/main/packages/worker/src/transport.ts#L35)
+Defined in: [worker/src/transport.ts:35](https://github.com/hrbn/chronograph/blob/main/packages/worker/src/transport.ts#L35)
 
 #### Returns
 
@@ -30,7 +30,7 @@ Defined in: [worker/src/transport.ts:35](https://github.com/hrbn/workflow-engine
 stop(): void;
 ```
 
-Defined in: [worker/src/transport.ts:36](https://github.com/hrbn/workflow-engine/blob/main/packages/worker/src/transport.ts#L36)
+Defined in: [worker/src/transport.ts:36](https://github.com/hrbn/chronograph/blob/main/packages/worker/src/transport.ts#L36)
 
 #### Returns
 

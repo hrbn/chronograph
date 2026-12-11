@@ -10,7 +10,7 @@
 function fromPg(client): SqlExecutor;
 ```
 
-Defined in: [sdk/src/pg-tx.ts:21](https://github.com/hrbn/workflow-engine/blob/main/packages/sdk/src/pg-tx.ts#L21)
+Defined in: [sdk/src/pg-tx.ts:21](https://github.com/hrbn/chronograph/blob/main/packages/sdk/src/pg-tx.ts#L21)
 
 ## Parameters
 

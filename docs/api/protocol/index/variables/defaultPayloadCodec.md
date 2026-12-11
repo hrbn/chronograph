@@ -10,4 +10,4 @@
 const defaultPayloadCodec: PayloadCodec;
 ```
 
-Defined in: [codec.ts:197](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/codec.ts#L197)
+Defined in: [codec.ts:197](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/codec.ts#L197)

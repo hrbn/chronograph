@@ -66,6 +66,99 @@ export async function lookupTenantWebhook(
   return { tenantId: row.tenant_id, webhookSecret: row.webhook_secret };
 }
 
+export interface ApiKeyLookup {
+  id: string;
+  keyPrefix: string;
+  tenantId: string;
+  name: string;
+  secretHash: string;
+  roles: string[];
+  expiresAt: string | null;
+  revokedAt: string | null;
+  lastUsedAt: string | null;
+}
+
+export async function lookupApiKey(
+  pool: pg.Pool,
+  keyPrefix: string,
+): Promise<ApiKeyLookup | null> {
+  const res = await pool.query<{
+    id: string;
+    key_prefix: string;
+    tenant_id: string;
+    name: string;
+    secret_hash: string;
+    roles: string[];
+    expires_at: Date | null;
+    revoked_at: Date | null;
+    last_used_at: Date | null;
+  }>("SELECT * FROM chronograph.lookup_api_key_v1($1)", [keyPrefix]);
+  const row = res.rows[0];
+  if (!row) return null;
+  return {
+    id: row.id,
+    keyPrefix: row.key_prefix,
+    tenantId: row.tenant_id,
+    name: row.name,
+    secretHash: row.secret_hash,
+    roles: row.roles,
+    expiresAt: row.expires_at ? row.expires_at.toISOString() : null,
+    revokedAt: row.revoked_at ? row.revoked_at.toISOString() : null,
+    lastUsedAt: row.last_used_at ? row.last_used_at.toISOString() : null,
+  };
+}
+
+/**
+ * Throttled last_used_at touch inside a tenant-scoped transaction (SQL WHERE guards
+ * against concurrent races; callers should also skip calling when lookup lastUsedAt < 60s).
+ */
+export async function touchApiKeyLastUsed(
+  client: pg.PoolClient,
+  keyId: string,
+): Promise<boolean> {
+  const res = await client.query(
+    `UPDATE chronograph.api_keys
+     SET last_used_at = now()
+     WHERE id = $1
+       AND (last_used_at IS NULL OR last_used_at < now() - interval '60 seconds')`,
+    [keyId],
+  );
+  return (res.rowCount ?? 0) > 0;
+}
+
+export interface OAuthClientLookup {
+  clientId: string;
+  tenantId: string;
+  name: string;
+  secretHash: string;
+  roles: string[];
+  revokedAt: string | null;
+}
+
+export async function lookupOAuthClient(
+  pool: pg.Pool,
+  clientId: string,
+): Promise<OAuthClientLookup | null> {
+  const res = await pool.query<{
+    client_id: string;
+    tenant_id: string;
+    name: string;
+    secret_hash: string;
+    roles: string[];
+    revoked_at: Date | null;
+  }>("SELECT * FROM chronograph.lookup_oauth_client_v1($1)", [clientId]);
+  const row = res.rows[0];
+  if (!row) return null;
+  return {
+    clientId: row.client_id,
+    tenantId: row.tenant_id,
+    name: row.name,
+    secretHash: row.secret_hash,
+    roles: row.roles,
+    revokedAt: row.revoked_at ? row.revoked_at.toISOString() : null,
+  };
+}
+
 export async function getUserRoles(
   client: pg.PoolClient,
   userId: string,

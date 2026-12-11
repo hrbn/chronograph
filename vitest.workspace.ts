@@ -47,7 +47,7 @@ export default defineWorkspace([
       name: "chaos",
       environment: "node",
       testTimeout: 180_000,
-      hookTimeout: 120_000,
+      hookTimeout: 240_000,
       include: ["tests/chaos/**/*.test.ts"],
       exclude: ["**/node_modules/**", "**/dist/**"],
     },

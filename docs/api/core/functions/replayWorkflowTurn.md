@@ -10,7 +10,7 @@
 function replayWorkflowTurn(opts): Promise<ReplayTurnResult>;
 ```
 
-Defined in: [core/src/replayer.ts:115](https://github.com/hrbn/workflow-engine/blob/main/packages/core/src/replayer.ts#L115)
+Defined in: [core/src/replayer.ts:115](https://github.com/hrbn/chronograph/blob/main/packages/core/src/replayer.ts#L115)
 
 Deterministic microtask-quiescence turn runner.
 - Never throws to suspend: pending primitives return unsettled Promises.

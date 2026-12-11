@@ -10,7 +10,7 @@
 function isEncodedPayload(value): value is EncodedPayload;
 ```
 
-Defined in: [codec.ts:199](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/codec.ts#L199)
+Defined in: [codec.ts:199](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/codec.ts#L199)
 
 ## Parameters
 

@@ -10,7 +10,7 @@
 function defineWorkflow<TInput, TOutput>(opts): WorkflowDefinition<TInput, TOutput>;
 ```
 
-Defined in: [sdk/src/define.ts:64](https://github.com/hrbn/workflow-engine/blob/main/packages/sdk/src/define.ts#L64)
+Defined in: [sdk/src/define.ts:64](https://github.com/hrbn/chronograph/blob/main/packages/sdk/src/define.ts#L64)
 
 ## Type Parameters
 

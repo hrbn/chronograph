@@ -6,7 +6,7 @@
 
 # Interface: WorkflowDefinition\<TInput, TOutput\>
 
-Defined in: [sdk/src/define.ts:26](https://github.com/hrbn/workflow-engine/blob/main/packages/sdk/src/define.ts#L26)
+Defined in: [sdk/src/define.ts:26](https://github.com/hrbn/chronograph/blob/main/packages/sdk/src/define.ts#L26)
 
 ## Type Parameters
 
@@ -19,8 +19,8 @@ Defined in: [sdk/src/define.ts:26](https://github.com/hrbn/workflow-engine/blob/
 
 | Property | Modifier | Type | Defined in |
 | ------ | ------ | ------ | ------ |
-| <a id="property-name"></a> `name` | `readonly` | `string` | [sdk/src/define.ts:27](https://github.com/hrbn/workflow-engine/blob/main/packages/sdk/src/define.ts#L27) |
-| <a id="property-queue"></a> `queue` | `readonly` | `string` | [sdk/src/define.ts:28](https://github.com/hrbn/workflow-engine/blob/main/packages/sdk/src/define.ts#L28) |
-| <a id="property-input"></a> `input` | `readonly` | `StandardSchemaV1`\<`unknown`, `TInput`\> | [sdk/src/define.ts:29](https://github.com/hrbn/workflow-engine/blob/main/packages/sdk/src/define.ts#L29) |
-| <a id="property-output"></a> `output?` | `readonly` | `StandardSchemaV1`\<`unknown`, `TOutput`\> | [sdk/src/define.ts:30](https://github.com/hrbn/workflow-engine/blob/main/packages/sdk/src/define.ts#L30) |
-| <a id="property-run"></a> `run` | `readonly` | (`ctx`, `input`) => `Promise`\<`TOutput`\> | [sdk/src/define.ts:31](https://github.com/hrbn/workflow-engine/blob/main/packages/sdk/src/define.ts#L31) |
+| <a id="property-name"></a> `name` | `readonly` | `string` | [sdk/src/define.ts:27](https://github.com/hrbn/chronograph/blob/main/packages/sdk/src/define.ts#L27) |
+| <a id="property-queue"></a> `queue` | `readonly` | `string` | [sdk/src/define.ts:28](https://github.com/hrbn/chronograph/blob/main/packages/sdk/src/define.ts#L28) |
+| <a id="property-input"></a> `input` | `readonly` | `StandardSchemaV1`\<`unknown`, `TInput`\> | [sdk/src/define.ts:29](https://github.com/hrbn/chronograph/blob/main/packages/sdk/src/define.ts#L29) |
+| <a id="property-output"></a> `output?` | `readonly` | `StandardSchemaV1`\<`unknown`, `TOutput`\> | [sdk/src/define.ts:30](https://github.com/hrbn/chronograph/blob/main/packages/sdk/src/define.ts#L30) |
+| <a id="property-run"></a> `run` | `readonly` | (`ctx`, `input`) => `Promise`\<`TOutput`\> | [sdk/src/define.ts:31](https://github.com/hrbn/chronograph/blob/main/packages/sdk/src/define.ts#L31) |

@@ -17,4 +17,4 @@ type WorkflowRunStatus =
   | "QUARANTINED_NONDETERMINISM";
 ```
 
-Defined in: [events.ts:9](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/events.ts#L9)
+Defined in: [events.ts:9](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/events.ts#L9)

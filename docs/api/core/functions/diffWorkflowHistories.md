@@ -10,7 +10,7 @@
 function diffWorkflowHistories(left, right): DiffEntry[];
 ```
 
-Defined in: [core/src/diff.ts:11](https://github.com/hrbn/workflow-engine/blob/main/packages/core/src/diff.ts#L11)
+Defined in: [core/src/diff.ts:11](https://github.com/hrbn/chronograph/blob/main/packages/core/src/diff.ts#L11)
 
 Aligns two workflow event streams by (commandId, eventType) and highlights
 exact matching, diverged, left-only, and right-only entries for the Fork Diff Viewer.

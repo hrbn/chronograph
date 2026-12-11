@@ -10,4 +10,4 @@
 const MAX_PAYLOAD_UTF8_BYTES: 262144 = 262_144;
 ```
 
-Defined in: [codec.ts:22](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/codec.ts#L22)
+Defined in: [codec.ts:22](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/codec.ts#L22)

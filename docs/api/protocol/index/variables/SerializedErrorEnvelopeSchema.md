@@ -17,4 +17,4 @@ const SerializedErrorEnvelopeSchema: ZodObject<{
 }, $strip>;
 ```
 
-Defined in: [rpc.ts:27](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/rpc.ts#L27)
+Defined in: [rpc.ts:27](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/rpc.ts#L27)

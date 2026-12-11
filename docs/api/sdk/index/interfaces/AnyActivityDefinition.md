@@ -6,7 +6,7 @@
 
 # Interface: AnyActivityDefinition
 
-Defined in: [sdk/src/define.ts:20](https://github.com/hrbn/workflow-engine/blob/main/packages/sdk/src/define.ts#L20)
+Defined in: [sdk/src/define.ts:20](https://github.com/hrbn/chronograph/blob/main/packages/sdk/src/define.ts#L20)
 
 ## Extends
 
@@ -24,6 +24,6 @@ Defined in: [sdk/src/define.ts:20](https://github.com/hrbn/workflow-engine/blob/
 | <a id="property-timeoutms"></a> `timeoutMs?` | `readonly` | `number` | [`ActivityDescriptor`](ActivityDescriptor.md).[`timeoutMs`](ActivityDescriptor.md#property-timeoutms) | protocol/dist/workflow.d.ts:9 |
 | <a id="property-__inputtype"></a> `__inputType?` | `readonly` | `unknown` | [`ActivityDescriptor`](ActivityDescriptor.md).[`__inputType`](ActivityDescriptor.md#property-__inputtype) | protocol/dist/workflow.d.ts:10 |
 | <a id="property-__outputtype"></a> `__outputType?` | `readonly` | `unknown` | [`ActivityDescriptor`](ActivityDescriptor.md).[`__outputType`](ActivityDescriptor.md#property-__outputtype) | protocol/dist/workflow.d.ts:11 |
-| <a id="property-input"></a> `input` | `readonly` | `StandardSchemaV1`\<`unknown`, `unknown`\> | - | [sdk/src/define.ts:21](https://github.com/hrbn/workflow-engine/blob/main/packages/sdk/src/define.ts#L21) |
-| <a id="property-output"></a> `output?` | `readonly` | `StandardSchemaV1`\<`unknown`, `unknown`\> | - | [sdk/src/define.ts:22](https://github.com/hrbn/workflow-engine/blob/main/packages/sdk/src/define.ts#L22) |
-| <a id="property-run"></a> `run` | `readonly` | (`ctx`, `input`) => `Promise`\<`unknown`\> | - | [sdk/src/define.ts:23](https://github.com/hrbn/workflow-engine/blob/main/packages/sdk/src/define.ts#L23) |
+| <a id="property-input"></a> `input` | `readonly` | `StandardSchemaV1`\<`unknown`, `unknown`\> | - | [sdk/src/define.ts:21](https://github.com/hrbn/chronograph/blob/main/packages/sdk/src/define.ts#L21) |
+| <a id="property-output"></a> `output?` | `readonly` | `StandardSchemaV1`\<`unknown`, `unknown`\> | - | [sdk/src/define.ts:22](https://github.com/hrbn/chronograph/blob/main/packages/sdk/src/define.ts#L22) |
+| <a id="property-run"></a> `run` | `readonly` | (`ctx`, `input`) => `Promise`\<`unknown`\> | - | [sdk/src/define.ts:23](https://github.com/hrbn/chronograph/blob/main/packages/sdk/src/define.ts#L23) |

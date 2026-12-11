@@ -10,4 +10,4 @@
 type StartRunRequest = z.infer<typeof StartRunRequestSchema>;
 ```
 
-Defined in: [rpc.ts:248](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/rpc.ts#L248)
+Defined in: [rpc.ts:248](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/rpc.ts#L248)

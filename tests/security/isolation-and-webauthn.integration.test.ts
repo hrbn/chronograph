@@ -21,7 +21,9 @@ import {
   withTenantTx,
 } from "@chronograph/db";
 import { defaultPayloadCodec } from "@chronograph/protocol";
+import { ChronographClient, defineWorkflow } from "@chronograph/sdk";
 import { createClientCredentialsAuthProvider } from "@chronograph/worker";
+import { z } from "zod";
 
 function withRole(connUri: string, role: string, password: string): string {
   const url = new URL(connUri);
@@ -943,5 +945,286 @@ describe("Negative Security Suite: Tenant RLS, Ed25519 Queue/Mode Scoping, CSRF 
       [rollbackApprovalId],
     );
     expect(stillPending.rows[0]?.status).toBe("PENDING");
+  });
+
+  it("authenticates ChronographClient via API keys and OAuth2 in oidc mode while enforcing RBAC, fail-closed Bearer precedence, cross-audience isolation, and human-only approvals", async () => {
+    // Seed active operator API key, viewer API key, revoked API key, expired API key, and OAuth2 clients
+    const opApiSecret = "opsecret0123456789abcdef";
+    const opApiKey = `chg_live_opkey0000001_${opApiSecret}`;
+    const viewerApiSecret = "vwsecret0123456789abcdef";
+    const viewerApiKey = `chg_live_vwkey0000002_${viewerApiSecret}`;
+    const revokedApiSecret = "rvsecret0123456789abcdef";
+    const revokedApiKey = `chg_live_rvkey0000003_${revokedApiSecret}`;
+    const expiredApiSecret = "exsecret0123456789abcdef";
+    const expiredApiKey = `chg_live_exkey0000004_${expiredApiSecret}`;
+
+    await adminPool.query(
+      `INSERT INTO chronograph.api_keys (key_prefix, tenant_id, name, secret_hash, roles, expires_at, revoked_at) VALUES
+         ('chg_live_opkey0000001', $1, 'op-key', $2, ARRAY['operator'], NULL, NULL),
+         ('chg_live_vwkey0000002', $1, 'viewer-key', $3, ARRAY['viewer'], NULL, NULL),
+         ('chg_live_rvkey0000003', $1, 'revoked-key', $4, ARRAY['operator'], NULL, now()),
+         ('chg_live_exkey0000004', $1, 'expired-key', $5, ARRAY['operator'], now() - interval '5 minutes', NULL)`,
+      [
+        tenantA,
+        hashWorkerSecret(opApiSecret),
+        hashWorkerSecret(viewerApiSecret),
+        hashWorkerSecret(revokedApiSecret),
+        hashWorkerSecret(expiredApiSecret),
+      ],
+    );
+
+    await adminPool.query(
+      `INSERT INTO chronograph.oauth_clients (client_id, tenant_id, name, secret_hash, roles, revoked_at) VALUES
+         ('oac_op_a', $1, 'op-oauth', $2, ARRAY['operator'], NULL),
+         ('oac_viewer_a', $1, 'viewer-oauth', $3, ARRAY['viewer'], NULL),
+         ('oac_revoked_a', $1, 'revoked-oauth', $4, ARRAY['operator'], now())`,
+      [
+        tenantA,
+        hashWorkerSecret("oac-op-secret"),
+        hashWorkerSecret("oac-viewer-secret"),
+        hashWorkerSecret("oac-revoked-secret"),
+      ],
+    );
+
+    const testWf = defineWorkflow({
+      name: "service-auth-wf",
+      queue: "queue-a",
+      input: z.object({ orderId: z.string() }),
+      async run(_ctx, input) {
+        return { ok: input.orderId };
+      },
+    });
+
+    // 1. End-to-end ChronographClient with static API key (no CSRF headers or cookies)
+    const apiKeyClient = new ChronographClient({ baseUrl, apiKey: opApiKey });
+    const startedByKey = await apiKeyClient.start(
+      testWf,
+      { orderId: "ord-api-1" },
+      { workflowId: "wf-api-key-1", idempotencyKey: "idem-api-key-1" },
+    );
+    expect(startedByKey.outcome).toBe("CREATED");
+    const fetchedByKey = await apiKeyClient.getRun(startedByKey.runId);
+    expect(fetchedByKey.id).toBe(startedByKey.runId);
+    const sigByKey = await apiKeyClient.signal("wf-api-key-1", "ping", { n: 1 }, { idempotencyKey: "sig-k1" });
+    expect(sigByKey.duplicated).toBe(false);
+    await apiKeyClient.cancel(startedByKey.runId, "Done testing apiKey");
+
+    // 2. End-to-end ChronographClient with OAuth2 client_credentials
+    const oauthClient = new ChronographClient({
+      baseUrl,
+      oauth2: { clientId: "oac_op_a", clientSecret: "oac-op-secret" },
+    });
+    try {
+      const startedByOAuth = await oauthClient.start(
+        testWf,
+        { orderId: "ord-oauth-1" },
+        { workflowId: "wf-oauth-1", idempotencyKey: "idem-oauth-1" },
+      );
+      expect(startedByOAuth.outcome).toBe("CREATED");
+      const fetchedByOAuth = await oauthClient.getRun(startedByOAuth.runId);
+      expect(fetchedByOAuth.id).toBe(startedByOAuth.runId);
+    } finally {
+      oauthClient.close();
+    }
+
+    // 3. GET /v1/auth/me returns nullable userId/email + actorId + authMethod for machine callers
+    const meKey = await app.inject({
+      method: "GET",
+      url: "/v1/auth/me",
+      headers: { authorization: `bearer ${opApiKey}` }, // case-insensitive scheme
+    });
+    expect(meKey.statusCode).toBe(200);
+    expect(meKey.json()).toMatchObject({
+      authenticated: true,
+      userId: null,
+      email: null,
+      tenantId: tenantA,
+      actorId: "api-key:chg_live_opkey0000001",
+      authMethod: "api_key",
+      roles: ["operator"],
+    });
+
+    // 4. RBAC check after memoized base auth in keyGenerator: viewer API key & viewer OAuth2 token
+    //    can GET /v1/runs (200) but MUST get 403 on POST /v1/runs (no RBAC bypass!)
+    const viewerRead = await app.inject({
+      method: "GET",
+      url: "/v1/runs",
+      headers: { authorization: `Bearer ${viewerApiKey}` },
+    });
+    expect(viewerRead.statusCode).toBe(200);
+
+    const viewerWrite = await app.inject({
+      method: "POST",
+      url: "/v1/runs",
+      headers: { authorization: `Bearer ${viewerApiKey}` },
+      payload: { workflowName: "x", input: {} },
+    });
+    expect(viewerWrite.statusCode).toBe(403);
+
+    const oauthViewerTokRes = await app.inject({
+      method: "POST",
+      url: "/v1/oauth/token",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      payload: "grant_type=client_credentials&client_id=oac_viewer_a&client_secret=oac-viewer-secret",
+    });
+    expect(oauthViewerTokRes.statusCode).toBe(200);
+    const oauthViewerJwt = oauthViewerTokRes.json<{ access_token: string }>().access_token;
+
+    const oauthViewerWrite = await app.inject({
+      method: "POST",
+      url: "/v1/runs",
+      headers: { authorization: `Bearer ${oauthViewerJwt}` },
+      payload: { workflowName: "x", input: {} },
+    });
+    expect(oauthViewerWrite.statusCode).toBe(403);
+
+    // 5. Revoked/expired API keys & revoked OAuth2 client fail with 401
+    for (const badKey of [revokedApiKey, expiredApiKey, "chg_live_unknown0000_0123456789abcdef"]) {
+      const r = await app.inject({
+        method: "GET",
+        url: "/v1/runs",
+        headers: { authorization: `Bearer ${badKey}` },
+      });
+      expect(r.statusCode).toBe(401);
+    }
+    const revokedOauthRes = await app.inject({
+      method: "POST",
+      url: "/v1/oauth/token",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      payload: "grant_type=client_credentials&client_id=oac_revoked_a&client_secret=oac-revoked-secret",
+    });
+    expect(revokedOauthRes.statusCode).toBe(401);
+
+    // 6. Malformed Authorization: Bearer header alongside a valid session cookie MUST fail closed (401)
+    const malformedWithCookie = await app.inject({
+      method: "GET",
+      url: "/v1/runs",
+      headers: {
+        authorization: "Bearer ",
+        cookie: cookieApproverA,
+      },
+    });
+    expect(malformedWithCookie.statusCode).toBe(401);
+
+    const extraTokenWithCookie = await app.inject({
+      method: "GET",
+      url: "/v1/runs",
+      headers: {
+        authorization: `Bearer ${opApiKey} extra`,
+        cookie: cookieApproverA,
+      },
+    });
+    expect(extraTokenWithCookie.statusCode).toBe(401);
+
+    // 7. Cross-audience JWT isolation: worker JWT rejected on /v1/runs; OAuth2 JWT rejected on /v1/worker/*
+    const workerJwt = (
+      await jwtIssuer.signWorkerToken({
+        sub: "worker-client:worker-live-qa",
+        tenantId: tenantA,
+        namespace: "default",
+        queues: ["queue-a"],
+        queueMode: "live",
+        workerBuildId: "v1",
+      })
+    ).accessToken;
+    const workerOnApi = await app.inject({
+      method: "GET",
+      url: "/v1/runs",
+      headers: { authorization: `Bearer ${workerJwt}` },
+    });
+    expect(workerOnApi.statusCode).toBe(401);
+
+    const oauthOpTokRes = await app.inject({
+      method: "POST",
+      url: "/v1/oauth/token",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      payload: "grant_type=client_credentials&client_id=oac_op_a&client_secret=oac-op-secret",
+    });
+    const oauthOpJwt = oauthOpTokRes.json<{ access_token: string }>().access_token;
+    const oauthOnWorker = await app.inject({
+      method: "POST",
+      url: "/v1/worker/tasks/claim",
+      headers: { authorization: `Bearer ${oauthOpJwt}` },
+      payload: {
+        workerId: "rogue",
+        queueName: "queue-a",
+        queueMode: "live",
+        taskType: "WORKFLOW_TURN",
+        maxTasks: 1,
+        leaseDurationMs: 5000,
+        pollWaitMs: 100,
+      },
+    });
+    expect(oauthOnWorker.statusCode).toBe(401);
+
+    // 8. Machine callers can READ /v1/approvals but MUST receive 403 on WebAuthn + ALL approval mutations
+    //    (including requirePasskey: false, preventing decided_by FK 500s)
+    const noPkRunRes = await adminPool.query<{ run_id: string }>(
+      "SELECT run_id FROM chronograph.start_run_v1($1, 'default', 'no-pk-wf', 'wf-machine-appr', 'queue-a', 'idem-machine-appr', $2::jsonb, NULL)",
+      [tenantA, JSON.stringify(defaultPayloadCodec.encode({ amt: 100 }))],
+    );
+    const noPkRunId = noPkRunRes.rows[0]!.run_id;
+    const noPkApprovalId = (
+      await adminPool.query<{ id: string }>(
+        `INSERT INTO chronograph.approval_requests (
+           tenant_id, run_id, scheduled_seq, command_id, is_shadow,
+           required_role, require_passkey, payload_json, payload_digest, status
+         ) VALUES ($1, $2, 2, 'root/appr:0:low', false, 'operator', false, '{}'::jsonb, '\\x00'::bytea, 'PENDING')
+         RETURNING id`,
+        [tenantA, noPkRunId],
+      )
+    ).rows[0]!.id;
+
+    for (const authHeader of [`Bearer ${opApiKey}`, `Bearer ${oauthOpJwt}`]) {
+      const listRes = await app.inject({
+        method: "GET",
+        url: "/v1/approvals",
+        headers: { authorization: authHeader },
+      });
+      expect(listRes.statusCode).toBe(200);
+
+      const regRes = await app.inject({
+        method: "POST",
+        url: "/v1/auth/webauthn/register/options",
+        headers: { authorization: authHeader },
+        payload: {},
+      });
+      expect(regRes.statusCode).toBe(403);
+
+      const chalRes = await app.inject({
+        method: "POST",
+        url: `/v1/approvals/${noPkApprovalId}/challenge`,
+        headers: { authorization: authHeader },
+        payload: { decision: "APPROVED" },
+      });
+      expect(chalRes.statusCode).toBe(403);
+
+      const decideRes = await app.inject({
+        method: "POST",
+        url: `/v1/approvals/${noPkApprovalId}/decide`,
+        headers: { authorization: authHeader },
+        payload: { decision: "APPROVED", reason: "Machine attempt on non-passkey approval" },
+      });
+      expect(decideRes.statusCode).toBe(403);
+    }
+
+    // 9. Public /v1/ui-config requests do not increment MISSING_SESSION metrics
+    const metricsBefore = (await app.inject({ method: "GET", url: "/metrics" })).body;
+    const missingBefore =
+      Number(
+        /chronograph_auth_failures_total\{[^}]*error_class="MISSING_SESSION"[^}]*\}\s+(\d+)/.exec(
+          metricsBefore,
+        )?.[1] ?? "0",
+      );
+    const uiRes = await app.inject({ method: "GET", url: "/v1/ui-config" });
+    expect(uiRes.statusCode).toBe(200);
+    const metricsAfter = (await app.inject({ method: "GET", url: "/metrics" })).body;
+    const missingAfter =
+      Number(
+        /chronograph_auth_failures_total\{[^}]*error_class="MISSING_SESSION"[^}]*\}\s+(\d+)/.exec(
+          metricsAfter,
+        )?.[1] ?? "0",
+      );
+    expect(missingAfter).toBe(missingBefore);
   });
 });

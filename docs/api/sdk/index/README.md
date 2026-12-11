@@ -19,6 +19,7 @@
 | [ActivityDescriptor](interfaces/ActivityDescriptor.md) | - |
 | [ApprovalResult](interfaces/ApprovalResult.md) | - |
 | [WorkflowContext](interfaces/WorkflowContext.md) | - |
+| [ChronographClientOAuth2Options](interfaces/ChronographClientOAuth2Options.md) | - |
 | [ChronographClientOptions](interfaces/ChronographClientOptions.md) | - |
 | [ActivityContext](interfaces/ActivityContext.md) | - |
 | [ActivityDefinition](interfaces/ActivityDefinition.md) | - |

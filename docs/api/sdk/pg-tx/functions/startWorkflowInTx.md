@@ -17,7 +17,7 @@ function startWorkflowInTx<TInput, TOutput>(
 }>;
 ```
 
-Defined in: [sdk/src/pg-tx.ts:67](https://github.com/hrbn/workflow-engine/blob/main/packages/sdk/src/pg-tx.ts#L67)
+Defined in: [sdk/src/pg-tx.ts:67](https://github.com/hrbn/chronograph/blob/main/packages/sdk/src/pg-tx.ts#L67)
 
 Initiates a workflow inside the caller's existing PostgreSQL transaction via
 SECURITY DEFINER function `chronograph.start_run_v1` (zero dual-writes).

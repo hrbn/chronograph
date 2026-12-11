@@ -10,7 +10,7 @@
 function createChronographMetrics(registry?): ChronographMetrics;
 ```
 
-Defined in: [telemetry/metrics.ts:41](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/telemetry/metrics.ts#L41)
+Defined in: [telemetry/metrics.ts:41](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/telemetry/metrics.ts#L41)
 
 ## Parameters
 

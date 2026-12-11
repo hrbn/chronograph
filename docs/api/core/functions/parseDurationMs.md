@@ -10,7 +10,7 @@
 function parseDurationMs(input): number;
 ```
 
-Defined in: [core/src/context.ts:13](https://github.com/hrbn/workflow-engine/blob/main/packages/core/src/context.ts#L13)
+Defined in: [core/src/context.ts:13](https://github.com/hrbn/chronograph/blob/main/packages/core/src/context.ts#L13)
 
 ## Parameters
 

@@ -14,4 +14,4 @@ const WorkerTokenRequestSchema: ZodObject<{
 }, $strip>;
 ```
 
-Defined in: [rpc.ts:223](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/rpc.ts#L223)
+Defined in: [rpc.ts:223](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/rpc.ts#L223)

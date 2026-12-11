@@ -10,13 +10,14 @@ import {
   type JWK,
 } from "jose";
 import { z } from "zod";
-import type { QueueMode } from "@chronograph/protocol";
+import { TENANT_ROLES, type QueueMode, type TenantRole } from "@chronograph/protocol";
 import type { WorkerPrincipal } from "../plugins/worker-auth.js";
 
 const scryptAsync = promisify(scrypt);
 
 const WORKER_JWT_ISSUER = "chronograph-control-plane";
 const WORKER_JWT_AUDIENCE = "chronograph-worker-rpc";
+const API_JWT_AUDIENCE = "chronograph-api";
 
 const WorkerJwtClaimsSchema = z.object({
   sub: z.string().min(1),
@@ -26,6 +27,18 @@ const WorkerJwtClaimsSchema = z.object({
   queue_mode: z.enum(["live", "shadow"]),
   worker_build_id: z.string().min(1),
 });
+
+const ApiJwtClaimsSchema = z.object({
+  sub: z.string().min(1),
+  tenant_id: z.string().uuid(),
+  roles: z.array(z.enum(TENANT_ROLES)).min(1),
+});
+
+export interface ApiTokenPrincipal {
+  sub: string;
+  tenantId: string;
+  roles: TenantRole[];
+}
 
 export function hashWorkerSecret(secret: string): string {
   const salt = randomBytes(16).toString("hex");
@@ -79,6 +92,15 @@ export interface WorkerJwtIssuer {
     ttlSeconds?: number,
   ): Promise<{ accessToken: string; expiresIn: number; expiresAt: string }>;
   verifyWorkerToken(token: string): Promise<WorkerPrincipal | null>;
+  signApiToken(
+    claims: {
+      sub: string;
+      tenantId: string;
+      roles: string[];
+    },
+    ttlSeconds?: number,
+  ): Promise<{ accessToken: string; expiresIn: number; expiresAt: string }>;
+  verifyApiToken(token: string): Promise<ApiTokenPrincipal | null>;
 }
 
 export async function createWorkerJwtIssuer(cfg: JwtIssuerConfig = {}): Promise<WorkerJwtIssuer> {
@@ -127,8 +149,11 @@ export async function createWorkerJwtIssuer(cfg: JwtIssuerConfig = {}): Promise<
       if (!activePrivateKey) {
         throw new Error("Worker JWT issuer is not ready: CHRONOGRAPH_JWT_ACTIVE_KEY is not configured");
       }
-      const nowSec = Math.floor(Date.now() / 1000);
-      const expSec = nowSec + ttlSeconds;
+      const nowMs = Date.now();
+      const iatSec = Math.floor(nowMs / 1000);
+      // Round exp up to the next whole second + ttlSeconds so advertised expiresIn never
+      // exceeds actual token validity even when issued near a second boundary (e.g. .950s).
+      const expSec = Math.ceil(nowMs / 1000) + ttlSeconds;
       const accessToken = await new SignJWT({
         tenant_id: claims.tenantId,
         namespace: claims.namespace,
@@ -140,7 +165,7 @@ export async function createWorkerJwtIssuer(cfg: JwtIssuerConfig = {}): Promise<
         .setIssuer(WORKER_JWT_ISSUER)
         .setAudience(WORKER_JWT_AUDIENCE)
         .setSubject(claims.sub)
-        .setIssuedAt(nowSec)
+        .setIssuedAt(iatSec)
         .setExpirationTime(expSec)
         .sign(activePrivateKey);
 
@@ -182,6 +207,68 @@ export async function createWorkerJwtIssuer(cfg: JwtIssuerConfig = {}): Promise<
           queues: parsed.data.queues,
           queueMode: parsed.data.queue_mode,
           workerBuildId: parsed.data.worker_build_id,
+        };
+      } catch {
+        return null;
+      }
+    },
+
+    async signApiToken(claims, ttlSeconds = 900) {
+      if (!activePrivateKey) {
+        throw new Error("JWT issuer is not ready: CHRONOGRAPH_JWT_ACTIVE_KEY is not configured");
+      }
+      const nowMs = Date.now();
+      const iatSec = Math.floor(nowMs / 1000);
+      // Round exp up to the next whole second + ttlSeconds so advertised expiresIn never
+      // exceeds actual token validity even when issued near a second boundary (e.g. .950s).
+      const expSec = Math.ceil(nowMs / 1000) + ttlSeconds;
+      const accessToken = await new SignJWT({
+        tenant_id: claims.tenantId,
+        roles: claims.roles,
+      })
+        .setProtectedHeader({ alg: "EdDSA", kid: activeKid, typ: "JWT" })
+        .setIssuer(WORKER_JWT_ISSUER)
+        .setAudience(API_JWT_AUDIENCE)
+        .setSubject(claims.sub)
+        .setIssuedAt(iatSec)
+        .setExpirationTime(expSec)
+        .sign(activePrivateKey);
+
+      return {
+        accessToken,
+        expiresIn: ttlSeconds,
+        expiresAt: new Date(expSec * 1000).toISOString(),
+      };
+    },
+
+    async verifyApiToken(token) {
+      if (!activePublicKey && verifyKeys.size === 0) return null;
+      try {
+        const { payload } = await jwtVerify(
+          token,
+          async (protectedHeader) => {
+            const kid = protectedHeader.kid;
+            if (kid) {
+              const matched = verifyKeys.get(kid);
+              if (matched) return matched;
+            }
+            if (!activePublicKey) {
+              throw new Error("No active signing key configured");
+            }
+            return activePublicKey;
+          },
+          {
+            issuer: WORKER_JWT_ISSUER,
+            audience: API_JWT_AUDIENCE,
+            algorithms: ["EdDSA"],
+          },
+        );
+        const parsed = ApiJwtClaimsSchema.safeParse(payload);
+        if (!parsed.success) return null;
+        return {
+          sub: parsed.data.sub,
+          tenantId: parsed.data.tenant_id,
+          roles: parsed.data.roles,
         };
       } catch {
         return null;
