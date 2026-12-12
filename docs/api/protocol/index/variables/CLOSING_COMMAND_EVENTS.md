@@ -10,4 +10,4 @@
 const CLOSING_COMMAND_EVENTS: ReadonlySet<WorkflowEventType>;
 ```
 
-Defined in: [events.ts:166](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/events.ts#L166)
+Defined in: [events.ts:167](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/events.ts#L167)

@@ -10,4 +10,4 @@
 type TimerKind = "SLEEP" | "APPROVAL_TIMEOUT" | "SIGNAL_TIMEOUT";
 ```
 
-Defined in: [events.ts:20](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/events.ts#L20)
+Defined in: [events.ts:21](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/events.ts#L21)

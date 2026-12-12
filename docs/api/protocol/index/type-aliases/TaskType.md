@@ -10,4 +10,4 @@
 type TaskType = "WORKFLOW_TURN" | "ACTIVITY";
 ```
 
-Defined in: [events.ts:19](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/events.ts#L19)
+Defined in: [events.ts:20](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/events.ts#L20)
