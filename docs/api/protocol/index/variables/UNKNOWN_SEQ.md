@@ -10,4 +10,4 @@
 const UNKNOWN_SEQ: 0 = 0;
 ```
 
-Defined in: [events.ts:143](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/events.ts#L143)
+Defined in: [events.ts:144](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/events.ts#L144)

@@ -16,6 +16,7 @@ import {
   type PrincipalResolver,
 } from "./plugins/csrf-rbac.js";
 import { createWorkerAuthVerifier, type WorkerAuthVerifier } from "./plugins/worker-auth.js";
+import { registerAdminRoutes } from "./routes/admin.js";
 import { registerApprovalRoutes } from "./routes/approvals.js";
 import { registerDemoChaosRoutes, type EcsChaosClient } from "./routes/demo-chaos.js";
 import { registerForkRoutes } from "./routes/forks.js";
@@ -208,6 +209,7 @@ export async function buildControlPlaneServer(deps: ControlPlaneServerDeps): Pro
       : {}),
   });
   registerApprovalRoutes(app, { apiPool, wakeupBus, metrics, resolvePrincipal, webauthn });
+  registerAdminRoutes(app, { apiPool, resolvePrincipal });
   registerForkRoutes(app, { apiPool, wakeupBus, resolvePrincipal });
   registerDemoChaosRoutes(app, {
     config: deps.config,

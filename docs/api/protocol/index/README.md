@@ -20,6 +20,7 @@
 | [ActivityTimeoutError](classes/ActivityTimeoutError.md) | - |
 | [PayloadTooLargeError](classes/PayloadTooLargeError.md) | - |
 | [ForkValidationError](classes/ForkValidationError.md) | - |
+| [AdminValidationError](classes/AdminValidationError.md) | - |
 
 ## Interfaces
 
@@ -87,6 +88,7 @@
 | ------ | ------ |
 | [MAX\_PAYLOAD\_UTF8\_BYTES](variables/MAX_PAYLOAD_UTF8_BYTES.md) | - |
 | [defaultPayloadCodec](variables/defaultPayloadCodec.md) | - |
+| [QUEUE\_MODES](variables/QUEUE_MODES.md) | - |
 | [WORKFLOW\_EVENT\_TYPES](variables/WORKFLOW_EVENT_TYPES.md) | - |
 | [TENANT\_ROLES](variables/TENANT_ROLES.md) | - |
 | [UUID\_REGEX](variables/UUID_REGEX.md) | - |

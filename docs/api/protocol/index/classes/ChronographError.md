@@ -23,6 +23,7 @@ Defined in: [errors.ts:10](https://github.com/hrbn/chronograph/blob/main/package
 - [`ActivityTimeoutError`](ActivityTimeoutError.md)
 - [`PayloadTooLargeError`](PayloadTooLargeError.md)
 - [`ForkValidationError`](ForkValidationError.md)
+- [`AdminValidationError`](AdminValidationError.md)
 
 ## Constructors
 
