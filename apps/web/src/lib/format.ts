@@ -122,33 +122,3 @@ export function formatRelativeTime(iso: string, nowMs: number = Date.now()): str
     ...(d.getFullYear() !== now.getFullYear() ? { year: "numeric" } : {}),
   });
 }
-
-const usdFormatter = new Intl.NumberFormat("en-US", {
-  style: "currency",
-  currency: "USD",
-});
-
-export function formatUsdFromCents(cents: number): string {
-  return usdFormatter.format(cents / 100);
-}
-
-export function parseDollarsToCents(raw: string): number | null {
-  const cleaned = raw.trim().replace(/[$,\s]/g, "");
-  if (!cleaned) return null;
-  if (!/^\d+(\.\d{0,2})?$/.test(cleaned)) return null;
-  const value = Number(cleaned);
-  if (!Number.isFinite(value) || value <= 0) return null;
-  return Math.round(value * 100);
-}
-
-export function formatIbanDisplay(raw: string): string {
-  if (/[^A-Za-z0-9\s]/.test(raw)) {
-    return raw;
-  }
-  const compact = raw.replace(/\s+/g, "").toUpperCase();
-  return compact.replace(/(.{4})(?=.)/g, "$1 ");
-}
-
-export function normalizeIbanForSubmit(display: string): string {
-  return display.replace(/\s+/g, "");
-}

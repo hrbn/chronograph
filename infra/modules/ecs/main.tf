@@ -31,6 +31,7 @@ variable "session_secret" {
   type      = string
   sensitive = true
 }
+variable "enable_demo_mode" { type = bool }
 variable "enable_demo_chaos" { type = bool }
 
 locals {
@@ -110,6 +111,7 @@ resource "aws_ecs_task_definition" "control_plane" {
         { name = "OIDC_REDIRECT_URI", value = "http://localhost:8080/v1/auth/callback" },
         { name = "WEBAUTHN_RP_ID", value = "localhost" },
         { name = "WEBAUTHN_ORIGIN", value = "http://localhost:8080" },
+        { name = "ENABLE_DEMO_MODE", value = tostring(var.enable_demo_mode) },
         { name = "ENABLE_DEMO_CHAOS", value = tostring(var.enable_demo_chaos) },
         { name = "AWS_REGION", value = var.aws_region },
         { name = "AWS_ENDPOINT_URL", value = var.floci_internal_endpoint },

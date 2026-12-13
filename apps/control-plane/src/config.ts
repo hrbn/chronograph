@@ -1,5 +1,10 @@
 import { z } from "zod";
 
+const booleanEnv = z
+  .union([z.boolean(), z.string()])
+  .default("false")
+  .transform((v) => v === true || v === "true");
+
 const EnvSchema = z.object({
   PORT: z.coerce.number().int().nonnegative().default(8080),
   HOST: z.string().default("0.0.0.0"),
@@ -24,6 +29,8 @@ const EnvSchema = z.object({
   OIDC_TOKEN_INTERNAL_URL: z.string().url().optional(),
   COGNITO_ENDPOINT_INTERNAL_URL: z.string().url().optional(),
   OIDC_CLIENT_ID: z.string().min(1).optional(),
+  OIDC_CLIENT_SECRET: z.string().min(1).optional(),
+  OIDC_PROVIDER_NAME: z.string().trim().min(1).default("SSO"),
   OIDC_REDIRECT_URI: z.string().url().default("http://localhost:8080/v1/auth/callback"),
   WEBAUTHN_RP_NAME: z.string().default("Chronograph"),
   WEBAUTHN_RP_ID: z.string().default("localhost"),
@@ -31,10 +38,8 @@ const EnvSchema = z.object({
   RATE_LIMIT_API_PER_MIN: z.coerce.number().int().positive().default(600),
   RATE_LIMIT_WEBHOOK_PER_MIN: z.coerce.number().int().positive().default(60),
   OAUTH_TOKEN_TTL_SECONDS: z.coerce.number().int().positive().max(86_400).default(900),
-  ENABLE_DEMO_CHAOS: z
-    .union([z.boolean(), z.string()])
-    .default("false")
-    .transform((v) => v === true || v === "true"),
+  ENABLE_DEMO_MODE: booleanEnv,
+  ENABLE_DEMO_CHAOS: booleanEnv,
   AWS_REGION: z.string().default("us-east-1"),
   AWS_ENDPOINT_URL: z.string().url().optional(),
   ECS_CLUSTER_NAME: z.string().default("chronograph-cluster"),

@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import { createRemoteJWKSet, jwtVerify, SignJWT } from "jose";
 import type pg from "pg";
@@ -21,6 +21,82 @@ function toBase64Url(buf: Buffer): string {
 
 function sha256Base64Url(value: string): string {
   return toBase64Url(createHash("sha256").update(value, "utf8").digest());
+}
+
+export function isOidcLoginConfigured(config: ControlPlaneConfig): boolean {
+  return Boolean(
+    config.OIDC_ISSUER_EXTERNAL &&
+      config.OIDC_CLIENT_ID &&
+      config.OIDC_JWKS_INTERNAL_URL &&
+      config.OIDC_TOKEN_INTERNAL_URL,
+  );
+}
+
+export function isPasswordLoginConfigured(config: ControlPlaneConfig): boolean {
+  return Boolean(
+    config.COGNITO_ENDPOINT_INTERNAL_URL &&
+      config.OIDC_CLIENT_ID &&
+      config.OIDC_ISSUER_EXTERNAL &&
+      config.OIDC_JWKS_INTERNAL_URL,
+  );
+}
+
+export function computeCognitoSecretHash(
+  username: string,
+  clientId: string,
+  clientSecret: string,
+): string {
+  return createHmac("sha256", clientSecret)
+    .update(`${username}${clientId}`, "utf8")
+    .digest("base64");
+}
+
+export function buildCognitoPasswordAuthBody(opts: {
+  clientId: string;
+  clientSecret?: string | undefined;
+  email: string;
+  password: string;
+}): {
+  AuthFlow: "USER_PASSWORD_AUTH";
+  ClientId: string;
+  AuthParameters: Record<string, string>;
+} {
+  const authParameters: Record<string, string> = {
+    USERNAME: opts.email,
+    PASSWORD: opts.password,
+  };
+  if (opts.clientSecret) {
+    authParameters.SECRET_HASH = computeCognitoSecretHash(
+      opts.email,
+      opts.clientId,
+      opts.clientSecret,
+    );
+  }
+  return {
+    AuthFlow: "USER_PASSWORD_AUTH",
+    ClientId: opts.clientId,
+    AuthParameters: authParameters,
+  };
+}
+
+export function buildOidcTokenExchangeParams(opts: {
+  clientId: string;
+  clientSecret?: string | undefined;
+  redirectUri: string;
+  code: string;
+  codeVerifier: string;
+}): URLSearchParams {
+  const params = new URLSearchParams({
+    grant_type: "authorization_code",
+    client_id: opts.clientId,
+    redirect_uri: opts.redirectUri,
+    code: opts.code,
+    code_verifier: opts.codeVerifier,
+  });
+  if (opts.clientSecret) {
+    params.set("client_secret", opts.clientSecret);
+  }
+  return params;
 }
 
 const PkceStateSchema = z.object({
@@ -75,7 +151,7 @@ export function registerOidcRoutes(app: FastifyInstance, deps: OidcRoutesDeps): 
   }
 
   app.get("/v1/auth/login", async (_req, reply) => {
-    if (!config.OIDC_ISSUER_EXTERNAL || !config.OIDC_CLIENT_ID) {
+    if (!isOidcLoginConfigured(config)) {
       return reply.code(501).send({ error: "OIDC is not configured on this Control Plane instance" });
     }
 
@@ -99,10 +175,10 @@ export function registerOidcRoutes(app: FastifyInstance, deps: OidcRoutesDeps): 
 
     const authorizeEndpoint =
       config.OIDC_AUTHORIZE_URL ??
-      `${config.OIDC_ISSUER_EXTERNAL.replace(/\/$/, "")}/oauth2/authorize`;
+      `${config.OIDC_ISSUER_EXTERNAL!.replace(/\/$/, "")}/oauth2/authorize`;
     const url = new URL(authorizeEndpoint);
     url.searchParams.set("response_type", "code");
-    url.searchParams.set("client_id", config.OIDC_CLIENT_ID);
+    url.searchParams.set("client_id", config.OIDC_CLIENT_ID!);
     url.searchParams.set("redirect_uri", config.OIDC_REDIRECT_URI);
     url.searchParams.set("scope", "openid email profile");
     url.searchParams.set("state", state);
@@ -141,19 +217,19 @@ export function registerOidcRoutes(app: FastifyInstance, deps: OidcRoutesDeps): 
         return reply.code(401).send({ error: "Invalid or expired OIDC PKCE state" });
       }
 
-      if (!config.OIDC_TOKEN_INTERNAL_URL || !config.OIDC_CLIENT_ID) {
+      if (!isOidcLoginConfigured(config)) {
         return reply.code(501).send({ error: "OIDC token endpoint is not configured" });
       }
 
-      const tokenRes = await fetch(config.OIDC_TOKEN_INTERNAL_URL, {
+      const tokenRes = await fetch(config.OIDC_TOKEN_INTERNAL_URL!, {
         method: "POST",
         headers: { "content-type": "application/x-www-form-urlencoded" },
-        body: new URLSearchParams({
-          grant_type: "authorization_code",
-          client_id: config.OIDC_CLIENT_ID,
-          redirect_uri: config.OIDC_REDIRECT_URI,
+        body: buildOidcTokenExchangeParams({
+          clientId: config.OIDC_CLIENT_ID!,
+          clientSecret: config.OIDC_CLIENT_SECRET,
+          redirectUri: config.OIDC_REDIRECT_URI,
           code,
-          code_verifier: verifier,
+          codeVerifier: verifier,
         }),
       });
       if (!tokenRes.ok) {
@@ -206,24 +282,24 @@ export function registerOidcRoutes(app: FastifyInstance, deps: OidcRoutesDeps): 
     if (!parsed.success) {
       return reply.code(400).send({ error: "Invalid login body", issues: parsed.error.issues });
     }
-    if (!config.COGNITO_ENDPOINT_INTERNAL_URL || !config.OIDC_CLIENT_ID) {
+    if (!isPasswordLoginConfigured(config)) {
       return reply.code(501).send({ error: "Cognito password login is not configured" });
     }
 
-    const res = await fetch(config.COGNITO_ENDPOINT_INTERNAL_URL, {
+    const res = await fetch(config.COGNITO_ENDPOINT_INTERNAL_URL!, {
       method: "POST",
       headers: {
         "content-type": "application/x-amz-json-1.1",
         "x-amz-target": "AWSCognitoIdentityProviderService.InitiateAuth",
       },
-      body: JSON.stringify({
-        AuthFlow: "USER_PASSWORD_AUTH",
-        ClientId: config.OIDC_CLIENT_ID,
-        AuthParameters: {
-          USERNAME: parsed.data.email,
-          PASSWORD: parsed.data.password,
-        },
-      }),
+      body: JSON.stringify(
+        buildCognitoPasswordAuthBody({
+          clientId: config.OIDC_CLIENT_ID!,
+          clientSecret: config.OIDC_CLIENT_SECRET,
+          email: parsed.data.email,
+          password: parsed.data.password,
+        }),
+      ),
     });
     if (!res.ok) {
       metrics.authFailuresTotal.inc({ status: "401", error_class: "COGNITO_LOGIN_FAILED" });

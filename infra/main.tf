@@ -47,5 +47,6 @@ module "ecs" {
   jaeger_otlp_internal_endpoint = var.jaeger_otlp_internal_endpoint
   jwt_active_key_pem            = var.jwt_active_key_pem
   session_secret                = var.session_secret
+  enable_demo_mode              = var.enable_demo_mode
   enable_demo_chaos             = var.enable_demo_chaos
 }
