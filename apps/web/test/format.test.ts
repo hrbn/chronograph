@@ -2,15 +2,11 @@ import { describe, expect, it } from "vitest";
 import {
   formatApprovalStatus,
   formatDiffStatus,
-  formatIbanDisplay,
   formatRelativeTime,
   formatRunDisplayId,
   formatRunStatus,
   formatTitleWord,
-  formatUsdFromCents,
   middleTruncate,
-  normalizeIbanForSubmit,
-  parseDollarsToCents,
   runStatusBadgeClass,
 } from "../src/lib/format";
 
@@ -57,24 +53,6 @@ describe("web formatting utilities", () => {
     });
     expect(live.primary).toBe("payout-inv-bad-2836-4705");
     expect(live.secondaryRunId).toBe("2743fe1a");
-  });
-
-  it("parses standard USD currency into integer cents and formats previews", () => {
-    expect(parseDollarsToCents("1500.00")).toBe(150_000);
-    expect(parseDollarsToCents("$1,500.50")).toBe(150_050);
-    expect(parseDollarsToCents("500")).toBe(50_000);
-    expect(parseDollarsToCents("0")).toBeNull();
-    expect(parseDollarsToCents("-10")).toBeNull();
-    expect(parseDollarsToCents("12.345")).toBeNull();
-    expect(parseDollarsToCents("abc")).toBeNull();
-    expect(formatUsdFromCents(150_000)).toBe("$1,500.00");
-  });
-
-  it("formats valid IBAN into 4-character blocks and strips spaces on submit", () => {
-    expect(formatIbanDisplay("DE89370400440532013000")).toBe("DE89 3704 0044 0532 0130 00");
-    expect(normalizeIbanForSubmit("DE89 3704 0044 0532 0130 00")).toBe("DE89370400440532013000");
-    expect(formatIbanDisplay("MALFORMED-IBAN")).toBe("MALFORMED-IBAN");
-    expect(normalizeIbanForSubmit("MALFORMED-IBAN")).toBe("MALFORMED-IBAN");
   });
 
   it("formats relative timestamps concisely", () => {

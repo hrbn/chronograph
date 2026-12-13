@@ -9,91 +9,12 @@ import {
   RouterProvider,
 } from "@tanstack/react-router";
 import { api } from "./api/client";
+import { LoginGate } from "./components/LoginGate";
+import { useUiConfig } from "./lib/useUiConfig";
 import { ApprovalsPage } from "./pages/ApprovalsPage";
 import { RunDetailPage } from "./pages/RunDetailPage";
 import { RunsPage } from "./pages/RunsPage";
 import { WorkersPage } from "./pages/WorkersPage";
-
-function LoginGate({ onLoggedIn }: { onLoggedIn: () => void }) {
-  const [email, setEmail] = useState("admin@demo.local");
-  const [password, setPassword] = useState("DemoPassword123!");
-  const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
-
-  const handlePasswordLogin = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError(null);
-    setLoading(true);
-    try {
-      await api.loginWithPassword(email, password);
-      onLoggedIn();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  return (
-    <div
-      style={{
-        minHeight: "100vh",
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "center",
-        padding: 24,
-      }}
-    >
-      <div className="card stack" style={{ width: "100%", maxWidth: 420 }}>
-        <div className="brand">
-          <span className="brand-dot" />
-          <span>Chronograph Console</span>
-        </div>
-        <div className="muted">
-          Sign in with your tenant account to inspect workflow timelines, launch shadow forks, and
-          authorize Passkey approval gates.
-        </div>
-
-        <a href="/v1/auth/login" className="btn btn-primary" style={{ textAlign: "center" }}>
-          Sign in via Cognito OIDC (PKCE)
-        </a>
-
-        <div className="muted" style={{ textAlign: "center", fontSize: 12 }}>
-          — or sign in directly (Floci Cognito direct sign-in) —
-        </div>
-
-        <form className="stack" onSubmit={(e) => void handlePasswordLogin(e)}>
-          <label className="stack" style={{ gap: 4 }}>
-            <span className="muted" style={{ fontSize: 12 }}>
-              Email
-            </span>
-            <input
-              type="email"
-              className="input"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-            />
-          </label>
-          <label className="stack" style={{ gap: 4 }}>
-            <span className="muted" style={{ fontSize: 12 }}>
-              Password
-            </span>
-            <input
-              type="password"
-              className="input"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-            />
-          </label>
-          {error && <div className="banner banner-danger">{error}</div>}
-          <button type="submit" className="btn" disabled={loading}>
-            {loading ? "Signing in…" : "Sign in with Email & Password"}
-          </button>
-        </form>
-      </div>
-    </div>
-  );
-}
 
 function AccountMenu({
   email,
@@ -224,6 +145,7 @@ function RootLayout() {
     queryKey: ["auth-me"],
     queryFn: () => api.getMe(),
   });
+  const uiConfigQuery = useUiConfig();
 
   const isAuthenticated = Boolean(meQuery.data?.authenticated);
 
@@ -234,13 +156,44 @@ function RootLayout() {
     refetchInterval: 5_000,
   });
 
-  if (meQuery.isLoading) {
+  if (meQuery.isLoading || (!isAuthenticated && uiConfigQuery.isLoading)) {
     return <div className="main-container muted">Connecting to Chronograph Control Plane…</div>;
   }
 
   if (!meQuery.data?.authenticated) {
+    if (uiConfigQuery.isError || !uiConfigQuery.data) {
+      return (
+        <div
+          style={{
+            minHeight: "100vh",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: 24,
+          }}
+        >
+          <div className="card stack" style={{ width: "100%", maxWidth: 420 }}>
+            <div className="brand">
+              <span className="brand-dot" />
+              <span>Chronograph Console</span>
+            </div>
+            <div className="banner banner-danger" style={{ marginBottom: 0 }}>
+              Failed to load Control Plane configuration.
+            </div>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => void uiConfigQuery.refetch()}
+            >
+              Retry
+            </button>
+          </div>
+        </div>
+      );
+    }
     return (
       <LoginGate
+        uiConfig={uiConfigQuery.data}
         onLoggedIn={() => {
           void qc.invalidateQueries({ queryKey: ["auth-me"] });
         }}
@@ -250,6 +203,7 @@ function RootLayout() {
 
   const me = meQuery.data;
   const pendingApprovalCount = pendingApprovalsQuery.data?.approvals.length ?? 0;
+  const showWorkersNav = Boolean(uiConfigQuery.data?.demoChaosEnabled);
 
   return (
     <div className="app-shell">
@@ -283,13 +237,15 @@ function RootLayout() {
                 </span>
               )}
             </Link>
-            <Link
-              to="/workers"
-              className="nav-link"
-              activeProps={{ className: "nav-link active" }}
-            >
-              Workers
-            </Link>
+            {showWorkersNav && (
+              <Link
+                to="/workers"
+                className="nav-link"
+                activeProps={{ className: "nav-link active" }}
+              >
+                Workers
+              </Link>
+            )}
           </nav>
         </div>
 

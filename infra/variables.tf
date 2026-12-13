@@ -113,10 +113,16 @@ variable "session_secret" {
   sensitive   = true
 }
 
+variable "enable_demo_mode" {
+  description = "Enable demo console presets and pre-filled demo login credentials."
+  type        = bool
+  default     = false
+}
+
 variable "enable_demo_chaos" {
   description = "Enable the scoped ECS Kill-Worker demo endpoint."
   type        = bool
-  default     = true
+  default     = false
 }
 
 variable "deploy_services" {

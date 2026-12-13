@@ -1,22 +1,19 @@
 import { useEffect, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import type { WorkflowRunStatus } from "@chronograph/protocol";
 import { api } from "../api/client";
 import { CopyButton } from "../components/CopyButton";
+import { StartWorkflowPanel } from "../components/StartWorkflowPanel";
 import {
-  formatIbanDisplay,
   formatRelativeTime,
   formatRunDisplayId,
   formatRunStatus,
-  formatUsdFromCents,
-  normalizeIbanForSubmit,
-  parseDollarsToCents,
   runStatusBadgeClass,
 } from "../lib/format";
+import { useUiConfig } from "../lib/useUiConfig";
 
 const PAGE_SIZE = 15;
-const PASSKEY_THRESHOLD_CENTS = 100_000;
 
 export function RunsPage() {
   const qc = useQueryClient();
@@ -28,13 +25,7 @@ export function RunsPage() {
   const [sseState, setSseState] = useState<"connecting" | "live" | "reconnecting">("connecting");
   const [nowMs, setNowMs] = useState(() => Date.now());
 
-  // Quick-launch form for vendor-payout demo
-  const [invoiceId, setInvoiceId] = useState(`inv-${Date.now().toString().slice(-4)}`);
-  const [vendorId, setVendorId] = useState("vendor-acme");
-  const [amountDollars, setAmountDollars] = useState("1500.00");
-  const [iban, setIban] = useState(() => formatIbanDisplay("DE89370400440532013000"));
-
-  const parsedAmountCents = parseDollarsToCents(amountDollars);
+  const uiConfigQuery = useUiConfig();
 
   const { data, isLoading, isFetching, error, refetch } = useQuery({
     queryKey: ["runs", statusFilter, workflowFilter],
@@ -80,31 +71,6 @@ export function RunsPage() {
       es.close();
     };
   }, [qc]);
-
-  const startMutation = useMutation({
-    mutationFn: () => {
-      if (parsedAmountCents === null) {
-        throw new Error("Enter a valid positive USD amount (for example 1500.00).");
-      }
-      return api.startRun({
-        workflowName: "vendor-payout",
-        workflowId: `payout-${invoiceId}-${Date.now().toString().slice(-4)}`,
-        queueName: "payments",
-        input: {
-          invoiceId,
-          vendorId,
-          amountCents: parsedAmountCents,
-          iban: normalizeIbanForSubmit(iban),
-          requirePasskey: true,
-          simulateDelayMs: 200,
-        },
-      });
-    },
-    onSuccess: (res) => {
-      void qc.invalidateQueries({ queryKey: ["runs"] });
-      void navigate({ to: "/runs/$runId", params: { runId: res.runId } });
-    },
-  });
 
   const allRuns = data?.runs ?? [];
   const filteredRuns = allRuns.filter((run) => {
@@ -273,8 +239,7 @@ export function RunsPage() {
                           className="muted"
                           style={{ textAlign: "center", padding: 24 }}
                         >
-                          No workflow runs match your filters. Launch a <code>vendor-payout</code>{" "}
-                          run on the right.
+                          No workflow runs match your filters. Start a workflow run on the right.
                         </td>
                       </tr>
                     )}
@@ -385,126 +350,10 @@ export function RunsPage() {
       </div>
 
       <div className="stack">
-        <div className="card stack">
-          <div className="card-header" style={{ marginBottom: 0 }}>
-            <h3 className="card-title">Start vendor-payout Workflow</h3>
-          </div>
-
-          <div className="preset-group">
-            <span className="muted" style={{ fontSize: 12 }}>
-              Presets
-            </span>
-            <div className="preset-grid">
-              <button
-                type="button"
-                className="preset-btn"
-                onClick={() => {
-                  setInvoiceId(`inv-ok-${Date.now().toString().slice(-4)}`);
-                  setAmountDollars("1500.00");
-                  setIban(formatIbanDisplay("DE89370400440532013000"));
-                }}
-              >
-                <span className="preset-btn-title">Passkey Payout</span>
-                <span className="preset-btn-sub">$1,500 · approval gate</span>
-              </button>
-              <button
-                type="button"
-                className="preset-btn"
-                onClick={() => {
-                  setInvoiceId(`inv-bad-${Date.now().toString().slice(-4)}`);
-                  setAmountDollars("500.00");
-                  setIban("MALFORMED-IBAN");
-                }}
-              >
-                <span className="preset-btn-title">Step-4 Failure</span>
-                <span className="preset-btn-sub">$500 · fork demo</span>
-              </button>
-            </div>
-          </div>
-
-          <div className="stack" style={{ gap: 10 }}>
-            <label className="stack" style={{ gap: 4 }}>
-              <span className="muted" style={{ fontSize: 12 }}>
-                Invoice ID
-              </span>
-              <input
-                className="input mono"
-                value={invoiceId}
-                onChange={(e) => setInvoiceId(e.target.value)}
-              />
-            </label>
-
-            <label className="stack" style={{ gap: 4 }}>
-              <span className="muted" style={{ fontSize: 12 }}>
-                Vendor ID
-              </span>
-              <input
-                className="input mono"
-                value={vendorId}
-                onChange={(e) => setVendorId(e.target.value)}
-              />
-            </label>
-
-            <label className="stack" style={{ gap: 4 }}>
-              <div className="field-label-row">
-                <span className="muted" style={{ fontSize: 12 }}>
-                  Amount (USD)
-                </span>
-                {parsedAmountCents !== null ? (
-                  <span className="mono tabular-nums" style={{ fontSize: 12, color: "var(--text)" }}>
-                    = {formatUsdFromCents(parsedAmountCents)}
-                  </span>
-                ) : (
-                  <span style={{ fontSize: 12, color: "#fca5a5" }}>Invalid amount</span>
-                )}
-              </div>
-              <div className="input-prefix-wrap">
-                <span className="input-prefix" aria-hidden="true">
-                  $
-                </span>
-                <input
-                  type="text"
-                  inputMode="decimal"
-                  className="input input-with-prefix mono"
-                  placeholder="1500.00"
-                  value={amountDollars}
-                  onChange={(e) => setAmountDollars(e.target.value)}
-                />
-              </div>
-              <span className="field-hint">
-                {parsedAmountCents !== null && parsedAmountCents >= PASSKEY_THRESHOLD_CENTS
-                  ? "Triggers Passkey Approval Gate (≥ $1,000.00)"
-                  : "Amounts ≥ $1,000.00 trigger Passkey Approval Gate"}
-              </span>
-            </label>
-
-            <label className="stack" style={{ gap: 4 }}>
-              <span className="muted" style={{ fontSize: 12 }}>
-                IBAN
-              </span>
-              <input
-                className="input mono"
-                value={iban}
-                onChange={(e) => setIban(formatIbanDisplay(e.target.value))}
-              />
-            </label>
-          </div>
-
-          {startMutation.isError && (
-            <div className="banner banner-danger" style={{ marginBottom: 0 }}>
-              {String(startMutation.error)}
-            </div>
-          )}
-
-          <button
-            type="button"
-            className="btn btn-primary"
-            disabled={startMutation.isPending || parsedAmountCents === null}
-            onClick={() => startMutation.mutate()}
-          >
-            {startMutation.isPending ? "Starting…" : "Run Workflow"}
-          </button>
-        </div>
+        <StartWorkflowPanel
+          demoMode={Boolean(uiConfigQuery.data?.demoMode)}
+          onStarted={(runId) => void navigate({ to: "/runs/$runId", params: { runId } })}
+        />
       </div>
     </div>
   );

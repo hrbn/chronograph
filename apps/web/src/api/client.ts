@@ -27,8 +27,21 @@ export interface AuthMeResponse {
 
 export interface UiConfigResponse {
   authMode: "dev" | "oidc";
+  demoMode: boolean;
+  oidcEnabled: boolean;
+  oidcProviderName: string;
+  passwordLoginEnabled: boolean;
   demoChaosEnabled: boolean;
   jaegerUiUrl: string;
+}
+
+export interface StartRunPayload {
+  workflowName: string;
+  workflowId?: string;
+  namespace?: string;
+  queueName?: string;
+  idempotencyKey?: string;
+  input: unknown;
 }
 
 export interface ApprovalItem {
@@ -116,12 +129,7 @@ export const api = {
     return apiJson<{ runs: WorkflowRunSummary[] }>(`/v1/runs${suffix}`);
   },
 
-  startRun(body: {
-    workflowName: string;
-    workflowId?: string;
-    queueName?: string;
-    input: unknown;
-  }): Promise<{ runId: string; outcome: string }> {
+  startRun(body: StartRunPayload): Promise<{ runId: string; outcome: string }> {
     return apiJson<{ runId: string; outcome: string }>("/v1/runs", {
       method: "POST",
       body: JSON.stringify(body),
