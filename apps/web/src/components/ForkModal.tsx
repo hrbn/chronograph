@@ -4,7 +4,7 @@ import {
   CLOSING_COMMAND_EVENTS,
   OPENING_COMMAND_EVENTS,
   type WorkflowEvent,
-} from "@chronograph/protocol";
+} from "@hrbn/chronograph-protocol";
 import { api } from "../api/client";
 import { decodeEncodedValue, safeJsonStringify } from "../lib/decodePayload";
 

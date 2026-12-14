@@ -1,4 +1,4 @@
-import type { WorkflowRunStatus } from "@chronograph/protocol";
+import type { WorkflowRunStatus } from "@hrbn/chronograph-protocol";
 
 export function formatRunStatus(status: WorkflowRunStatus): string {
   switch (status) {

@@ -14,13 +14,13 @@ import {
   revokeWorkerClient,
   upsertTenantUser,
   withTenantTx,
-} from "@chronograph/db";
+} from "@hrbn/chronograph-db";
 import {
   AdminValidationError,
   isUuid,
   QUEUE_MODES,
   TENANT_ROLES,
-} from "@chronograph/protocol";
+} from "@hrbn/chronograph-protocol";
 import {
   enforcePrincipal,
   TENANT_ADMIN_ROLES,

@@ -11,7 +11,7 @@ import {
   startWorkflowRun,
   unquarantineWorkflowRun,
   withTenantTx,
-} from "@chronograph/db";
+} from "@hrbn/chronograph-db";
 import {
   coerceEncodedPayload,
   isUuid,
@@ -19,8 +19,8 @@ import {
   TraceContextSchema,
   type StartRunOutcome,
   type TenantRole,
-} from "@chronograph/protocol";
-import { getTracer, injectTraceContext, withLinkedSpan } from "@chronograph/protocol/telemetry";
+} from "@hrbn/chronograph-protocol";
+import { getTracer, injectTraceContext, withLinkedSpan } from "@hrbn/chronograph-protocol/telemetry";
 import {
   ALL_READ_ROLES,
   enforcePrincipal,

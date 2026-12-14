@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { PostgreSqlContainer, type StartedPostgreSqlContainer } from "@testcontainers/postgresql";
 import pg from "pg";
-import { AdminValidationError } from "@chronograph/protocol";
+import { AdminValidationError } from "@hrbn/chronograph-protocol";
 import {
   createApiKey,
   createOAuthClient,
@@ -41,7 +41,7 @@ function withRole(connUri: string, username: string, password: string, dbName?: 
   return url.toString();
 }
 
-describe("@chronograph/db admin repository (non-superuser PG17, column-restricted grants & RLS)", () => {
+describe("@hrbn/chronograph-db admin repository (non-superuser PG17, column-restricted grants & RLS)", () => {
   let container: StartedPostgreSqlContainer;
   let superUrl: string;
   let superPool: pg.Pool;

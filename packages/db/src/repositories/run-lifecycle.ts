@@ -4,7 +4,7 @@ import type {
   TaskType,
   TraceContext,
   WorkflowRunStatus,
-} from "@chronograph/protocol";
+} from "@hrbn/chronograph-protocol";
 
 export function toQueueMode(isShadow: boolean): QueueMode {
   return isShadow ? "shadow" : "live";

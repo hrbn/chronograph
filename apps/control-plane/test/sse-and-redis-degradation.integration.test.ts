@@ -8,11 +8,11 @@ import {
   createPgPool,
   runMigrations,
   withTenantTx,
-} from "@chronograph/db";
+} from "@hrbn/chronograph-db";
 import { loadConfig } from "../src/config.js";
 import { buildControlPlaneServer } from "../src/server.js";
 import { RedisCoordinator } from "../src/services/redis.js";
-import { createChronographMetrics } from "@chronograph/protocol/telemetry";
+import { createChronographMetrics } from "@hrbn/chronograph-protocol/telemetry";
 import { Redis } from "ioredis";
 
 function withRole(connUri: string, role: string, password: string): string {

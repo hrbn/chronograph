@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
 import type pg from "pg";
-import { replayWorkflowTurn, type ActivityDescriptor, type WorkflowContext } from "@chronograph/core";
-import { listRunEvents, startWorkflowRun, withTenantTx } from "@chronograph/db";
-import { defaultPayloadCodec } from "@chronograph/protocol";
-import { createClientCredentialsAuthProvider, HttpWorkerTransport } from "@chronograph/worker";
+import { replayWorkflowTurn, type ActivityDescriptor, type WorkflowContext } from "@hrbn/chronograph-core";
+import { listRunEvents, startWorkflowRun, withTenantTx } from "@hrbn/chronograph-db";
+import { defaultPayloadCodec } from "@hrbn/chronograph-protocol";
+import { createClientCredentialsAuthProvider, HttpWorkerTransport } from "@hrbn/chronograph-worker";
 import { percentile } from "./b1-throughput.js";
 
 export interface B3DepthResult {

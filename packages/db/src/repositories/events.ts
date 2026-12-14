@@ -1,5 +1,5 @@
 import type pg from "pg";
-import type { TraceContext, WorkflowEvent } from "@chronograph/protocol";
+import type { TraceContext, WorkflowEvent } from "@hrbn/chronograph-protocol";
 
 interface EventRow {
   run_id: string;

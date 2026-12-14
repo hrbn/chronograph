@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import fc from "fast-check";
-import { defaultPayloadCodec, type WorkflowEvent } from "@chronograph/protocol";
+import { defaultPayloadCodec, type WorkflowEvent } from "@hrbn/chronograph-protocol";
 import { replayWorkflowTurn, type WorkflowContext } from "../src/index.js";
 
 /**
@@ -282,7 +282,7 @@ async function simulateWorkflow<T>(
   throw new Error("Simulation did not terminate within 30 turns");
 }
 
-describe("@chronograph/core deterministic replay (fast-check)", () => {
+describe("@hrbn/chronograph-core deterministic replay (fast-check)", () => {
   const doubleAct = { name: "double" };
   const addAct = { name: "add" };
 

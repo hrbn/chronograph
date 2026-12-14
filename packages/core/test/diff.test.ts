@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { defaultPayloadCodec, type WorkflowEvent } from "@chronograph/protocol";
+import { defaultPayloadCodec, type WorkflowEvent } from "@hrbn/chronograph-protocol";
 import { diffWorkflowHistories, parseDurationMs } from "../src/index.js";
 
-describe("@chronograph/core diffWorkflowHistories", () => {
+describe("@hrbn/chronograph-core diffWorkflowHistories", () => {
   it("aligns matching, diverged, left-only, and right-only events by (commandId, eventType)", () => {
     const base = {
       runId: "r1",

@@ -1,4 +1,4 @@
-import { initOtelSdk } from "@chronograph/protocol/telemetry";
+import { initOtelSdk } from "@hrbn/chronograph-protocol/telemetry";
 import { loadConfig } from "./config.js";
 import { buildControlPlaneServer } from "./server.js";
 

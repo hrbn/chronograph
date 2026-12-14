@@ -1,6 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import type pg from "pg";
-import type { ChronographMetrics } from "@chronograph/protocol/telemetry";
+import type { ChronographMetrics } from "@hrbn/chronograph-protocol/telemetry";
 import type { WorkerJwtIssuer } from "../services/jwt-issuer.js";
 
 export function registerHealthRoutes(

@@ -1,4 +1,4 @@
-import { defineWorkflow } from "@chronograph/sdk";
+import { defineWorkflow } from "@hrbn/chronograph-sdk";
 import { z } from "zod";
 import {
   disburseFundsActivity,

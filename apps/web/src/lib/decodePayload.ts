@@ -1,4 +1,4 @@
-import { defaultPayloadCodec, isEncodedPayload, type WorkflowEvent } from "@chronograph/protocol";
+import { defaultPayloadCodec, isEncodedPayload, type WorkflowEvent } from "@hrbn/chronograph-protocol";
 
 export function decodeEncodedValue(value: unknown): unknown {
   if (!isEncodedPayload(value)) return value;

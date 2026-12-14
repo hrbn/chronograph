@@ -1,0 +1,70 @@
+name: Publish Packages
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    name: Build, Verify & Publish @hrbn/chronograph-* to GitHub Packages
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.29.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          registry-url: "https://npm.pkg.github.com"
+          scope: "@hrbn"
+
+      - name: Verify tag matches all publishable package versions
+        run: |
+          node --input-type=module -e '
+            import fs from "node:fs";
+            import { PUBLISHABLE_PACKAGES } from "./scripts/publishable-packages.mjs";
+            const refName = process.env.TAG_REF ?? "";
+            const expected = refName.replace(/^v/, "");
+            if (!expected) {
+              console.error("Missing release tag name");
+              process.exit(1);
+            }
+            for (const { dir } of PUBLISHABLE_PACKAGES) {
+              const pkg = JSON.parse(fs.readFileSync(`${dir}/package.json`, "utf8"));
+              if (pkg.version !== expected) {
+                console.error(`Version mismatch in ${dir}/package.json: expected ${expected}, found ${pkg.version}`);
+                process.exit(1);
+              }
+            }
+            console.log(`All ${PUBLISHABLE_PACKAGES.length} library packages match release tag v${expected}`);
+          '
+        env:
+          TAG_REF: ${{ github.ref_name }}
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm typecheck
+      - run: pnpm lint
+      - run: pnpm docs:check
+      - run: pnpm test
+      - run: pnpm test:pack
+
+      - name: Publish library packages to GitHub Packages
+        run: |
+          node --input-type=module -e '
+            import { execFileSync } from "node:child_process";
+            import { PUBLISHABLE_PACKAGES } from "./scripts/publishable-packages.mjs";
+            const filterArgs = PUBLISHABLE_PACKAGES.flatMap(({ dir }) => ["--filter", `./${dir}`]);
+            execFileSync("pnpm", ["-r", ...filterArgs, "publish", "--no-git-checks"], {
+              stdio: "inherit",
+            });
+          '
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

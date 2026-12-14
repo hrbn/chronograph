@@ -1,8 +1,21 @@
 {
-  "name": "@chronograph/eslint-plugin",
+  "name": "@hrbn/chronograph-eslint-plugin",
   "version": "0.1.0",
-  "private": true,
+  "description": "ESLint rules enforcing deterministic workflow authoring in Chronograph",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/hrbn/chronograph.git",
+    "directory": "packages/eslint-plugin"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com"
+  },
   "type": "module",
+  "files": ["dist"],
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {

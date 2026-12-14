@@ -6,6 +6,46 @@ export function setDbPoolWaitObserver(observer: ((seconds: number) => void) | nu
   poolWaitObserver = observer;
 }
 
+export function buildPostgresUrl(opts: {
+  host: string;
+  port?: number | string | undefined;
+  database: string;
+  user: string;
+  password: string;
+}): string {
+  const port = opts.port !== undefined && String(opts.port).trim() !== "" ? String(opts.port).trim() : "5432";
+  const host = opts.host.includes(":") && !opts.host.startsWith("[") ? `[${opts.host}]` : opts.host;
+  return `postgres://${encodeURIComponent(opts.user)}:${encodeURIComponent(opts.password)}@${host}:${port}/${encodeURIComponent(opts.database)}`;
+}
+
+/**
+ * Resolves a PostgreSQL connection URL from either a direct `DATABASE_URL_*` environment
+ * variable or separate `DB_HOST` / `DB_PORT` / `DB_NAME` / user / password variables (safely
+ * percent-encoding credentials containing URI delimiters).
+ */
+export function resolvePostgresUrlFromEnv(
+  env: NodeJS.ProcessEnv,
+  opts: {
+    urlKey?: string;
+    userKey: string;
+    defaultUser?: string;
+    passwordKey: string;
+  },
+): string | undefined {
+  if (opts.urlKey) {
+    const direct = env[opts.urlKey]?.trim();
+    if (direct) return direct;
+  }
+  const host = env.DB_HOST?.trim();
+  const database = env.DB_NAME?.trim();
+  const user = env[opts.userKey]?.trim() || opts.defaultUser;
+  const password = env[opts.passwordKey];
+  if (host && database && user && typeof password === "string" && password.length > 0) {
+    return buildPostgresUrl({ host, port: env.DB_PORT, database, user, password });
+  }
+  return undefined;
+}
+
 export function createPgPool(connectionString: string, max = 20): pg.Pool {
   return new pg.Pool({
     connectionString,
