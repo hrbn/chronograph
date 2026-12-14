@@ -7,8 +7,8 @@ export type {
   WaitForApprovalOptions,
   WaitForSignalOptions,
   WorkflowContext,
-} from "@chronograph/protocol";
-import type { DurationInput } from "@chronograph/protocol";
+} from "@hrbn/chronograph-protocol";
+import type { DurationInput } from "@hrbn/chronograph-protocol";
 
 export function parseDurationMs(input: DurationInput): number {
   if (typeof input === "number") {

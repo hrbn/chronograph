@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
-import type { WorkflowRunStatus } from "@chronograph/protocol";
+import type { WorkflowRunStatus } from "@hrbn/chronograph-protocol";
 import { api } from "../api/client";
 import { CopyButton } from "../components/CopyButton";
 import { StartWorkflowPanel } from "../components/StartWorkflowPanel";

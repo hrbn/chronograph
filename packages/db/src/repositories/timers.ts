@@ -1,5 +1,5 @@
 import type pg from "pg";
-import type { TaskType, TimerKind, TraceContext, WorkflowRunStatus } from "@chronograph/protocol";
+import type { TaskType, TimerKind, TraceContext, WorkflowRunStatus } from "@hrbn/chronograph-protocol";
 import { withSystemTx } from "../client.js";
 import { appendWorkflowEvent } from "./events.js";
 import {

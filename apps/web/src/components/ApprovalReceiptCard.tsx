@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { WebAuthnReceipt } from "@chronograph/protocol";
+import type { WebAuthnReceipt } from "@hrbn/chronograph-protocol";
 import { formatApprovalStatus, middleTruncate } from "../lib/format";
 import { CopyButton } from "./CopyButton";
 

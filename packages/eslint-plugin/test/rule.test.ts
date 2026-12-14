@@ -9,7 +9,7 @@ const ruleTester = new RuleTester({
   },
 });
 
-describe("@chronograph/eslint-plugin no-nondeterministic-workflow-api", () => {
+describe("@hrbn/chronograph-eslint-plugin no-nondeterministic-workflow-api", () => {
   it("accepts deterministic workflow code and flags forbidden APIs", () => {
     ruleTester.run("no-nondeterministic-workflow-api", noNondeterministicWorkflowApi, {
       valid: [

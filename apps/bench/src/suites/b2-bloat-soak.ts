@@ -6,8 +6,8 @@ import {
   completeWorkflowTurn,
   startWorkflowRun,
   withTenantTx,
-} from "@chronograph/db";
-import { defaultPayloadCodec } from "@chronograph/protocol";
+} from "@hrbn/chronograph-db";
+import { defaultPayloadCodec } from "@hrbn/chronograph-protocol";
 import { percentile } from "./b1-throughput.js";
 
 export interface B2Sample {

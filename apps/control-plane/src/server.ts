@@ -6,8 +6,8 @@ import rateLimit from "@fastify/rate-limit";
 import fastifyStatic from "@fastify/static";
 import Fastify, { type FastifyInstance } from "fastify";
 import type pg from "pg";
-import { createPgPool, setDbPoolWaitObserver } from "@chronograph/db";
-import { createChronographMetrics, type ChronographMetrics } from "@chronograph/protocol/telemetry";
+import { createPgPool, setDbPoolWaitObserver } from "@hrbn/chronograph-db";
+import { createChronographMetrics, type ChronographMetrics } from "@hrbn/chronograph-protocol/telemetry";
 import type { ControlPlaneConfig } from "./config.js";
 import {
   createAuthResolvers,

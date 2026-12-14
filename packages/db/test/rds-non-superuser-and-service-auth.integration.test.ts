@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { PostgreSqlContainer, type StartedPostgreSqlContainer } from "@testcontainers/postgresql";
 import pg from "pg";
-import { defaultPayloadCodec } from "@chronograph/protocol";
+import { defaultPayloadCodec } from "@hrbn/chronograph-protocol";
 import {
   createPgPool,
   lookupApiKey,

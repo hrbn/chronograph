@@ -11,7 +11,7 @@ import type {
   WebAuthnReceipt,
   WorkflowEventType,
   WorkflowRunStatus,
-} from "@chronograph/protocol";
+} from "@hrbn/chronograph-protocol";
 
 export interface TenantsTable {
   id: Generated<string>;

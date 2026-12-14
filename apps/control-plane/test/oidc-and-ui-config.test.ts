@@ -30,6 +30,7 @@ async function withTestServer<T>(
     config: loadConfig({
       PORT: "0",
       DATABASE_URL_API: "postgres://u:p@localhost:5432/db",
+      CHRONOGRAPH_SESSION_SECRET: "oidc-test-session-secret-0123456789abcdef",
       LOG_LEVEL: "silent",
       ...envOverrides,
     }),

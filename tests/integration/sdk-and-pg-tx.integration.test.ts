@@ -2,11 +2,11 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { PostgreSqlContainer, type StartedPostgreSqlContainer } from "@testcontainers/postgresql";
 import pg from "pg";
 import { z } from "zod";
-import { createPgPool, runMigrations } from "@chronograph/db";
-import { defineWorkflow } from "@chronograph/sdk";
-import { fromPg, signalWorkflowInTx, startWorkflowInTx } from "@chronograph/sdk/pg-tx";
+import { createPgPool, runMigrations } from "@hrbn/chronograph-db";
+import { defineWorkflow } from "@hrbn/chronograph-sdk";
+import { fromPg, signalWorkflowInTx, startWorkflowInTx } from "@hrbn/chronograph-sdk/pg-tx";
 
-describe("@chronograph/sdk/pg-tx atomic transactional triggering", () => {
+describe("@hrbn/chronograph-sdk/pg-tx atomic transactional triggering", () => {
   let container: StartedPostgreSqlContainer;
   let pool: pg.Pool;
   let tenantId: string;

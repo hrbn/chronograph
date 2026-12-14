@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import type { ApprovalDecision } from "@chronograph/protocol";
+import type { ApprovalDecision } from "@hrbn/chronograph-protocol";
 import { api, type ApprovalItem } from "../api/client";
 import { ApprovalReceiptCard } from "../components/ApprovalReceiptCard";
 import { CopyButton } from "../components/CopyButton";

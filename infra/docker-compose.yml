@@ -1,0 +1,156 @@
+name: chronograph
+
+x-control-plane-image: &control-plane-image
+  build:
+    context: ..
+    dockerfile: infra/docker/Dockerfile.control-plane
+  image: chronograph-control-plane:local
+
+x-db-common-env: &db-common-env
+  DB_HOST: postgres
+  DB_PORT: "5432"
+  DB_NAME: ${POSTGRES_DB:-chronograph}
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_ADMIN_USER:-chronograph_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:-chronograph_admin_dev_pass}
+      POSTGRES_DB: ${POSTGRES_DB:-chronograph}
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${POSTGRES_ADMIN_USER:-chronograph_admin} -d ${POSTGRES_DB:-chronograph}",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  dex:
+    image: ghcr.io/dexidp/dex:v2.41.1
+    command: ["dex", "serve", "/etc/dex/config.yaml"]
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:5556:5556"
+    volumes:
+      - ./dex/config.yaml:/etc/dex/config.yaml:ro
+
+  bootstrap:
+    <<: *control-plane-image
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - chronograph_secrets:/var/lib/chronograph/secrets
+      - ./scripts/bootstrap-compose.mjs:/app/bootstrap-compose.mjs:ro
+    environment:
+      <<: *db-common-env
+      DB_ADMIN_USER: ${POSTGRES_ADMIN_USER:-chronograph_admin}
+      DB_ADMIN_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:-chronograph_admin_dev_pass}
+      DB_API_PASSWORD: ${DB_API_PASSWORD:-chronograph_api_dev_pass}
+      DB_SYSTEM_PASSWORD: ${DB_SYSTEM_PASSWORD:-chronograph_system_dev_pass}
+      DEFAULT_TENANT_SLUG: ${DEFAULT_TENANT_SLUG:-default}
+      DEX_ADMIN_EMAIL: ${DEX_ADMIN_EMAIL:-admin@chronograph.local}
+      DEX_ADMIN_OIDC_SUB: ${DEX_ADMIN_OIDC_SUB:-CiQwOGE4Njg0Yi1kYjg4LTRiNzMtOTBhOS0zY2QxNjYxZjU0NjYSBWxvY2Fs}
+    command: ["node", "/app/bootstrap-compose.mjs"]
+
+  control-plane:
+    <<: *control-plane-image
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      dex:
+        condition: service_started
+      bootstrap:
+        condition: service_completed_successfully
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:8080:8080"
+    volumes:
+      - chronograph_secrets:/var/lib/chronograph/secrets:ro
+    environment:
+      <<: *db-common-env
+      PORT: "8080"
+      HOST: "0.0.0.0"
+      DB_API_USER: chronograph_api
+      DB_API_PASSWORD: ${DB_API_PASSWORD:-chronograph_api_dev_pass}
+      REDIS_URL: redis://redis:6379
+      CHRONOGRAPH_AUTH_MODE: oidc
+      CHRONOGRAPH_JWT_ACTIVE_KEY_FILE: /var/lib/chronograph/secrets/jwt_active.pem
+      CHRONOGRAPH_SESSION_SECRET_FILE: /var/lib/chronograph/secrets/session_secret
+      OIDC_ISSUER_EXTERNAL: ${OIDC_ISSUER_EXTERNAL:-http://localhost:5556/dex}
+      OIDC_AUTHORIZE_URL: ${OIDC_AUTHORIZE_URL:-http://localhost:5556/dex/auth}
+      OIDC_JWKS_INTERNAL_URL: ${OIDC_JWKS_INTERNAL_URL:-http://dex:5556/dex/keys}
+      OIDC_TOKEN_INTERNAL_URL: ${OIDC_TOKEN_INTERNAL_URL:-http://dex:5556/dex/token}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-chronograph-console}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-chronograph-dex-dev-secret}
+      OIDC_PROVIDER_NAME: ${OIDC_PROVIDER_NAME:-Dex SSO}
+      OIDC_REDIRECT_URI: ${OIDC_REDIRECT_URI:-http://localhost:8080/v1/auth/callback}
+      WEBAUTHN_RP_ID: ${WEBAUTHN_RP_ID:-localhost}
+      WEBAUTHN_ORIGIN: ${WEBAUTHN_ORIGIN:-http://localhost:8080}
+      ENABLE_DEMO_MODE: "false"
+      ENABLE_DEMO_CHAOS: "false"
+      JAEGER_UI_URL: ${JAEGER_UI_URL:-http://localhost:16686}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          'fetch("http://127.0.0.1:8080/readyz").then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))',
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  scheduler:
+    <<: *control-plane-image
+    command: ["node", "dist/scheduler.js"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      bootstrap:
+        condition: service_completed_successfully
+    environment:
+      <<: *db-common-env
+      DB_SYSTEM_USER: chronograph_system
+      DB_SYSTEM_PASSWORD: ${DB_SYSTEM_PASSWORD:-chronograph_system_dev_pass}
+      REDIS_URL: redis://redis:6379
+      SCHEDULER_METRICS_PORT: "9091"
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.62.0
+    profiles: ["observability"]
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:16686:16686"
+      - "${BIND_HOST:-127.0.0.1}:4317:4317"
+      - "${BIND_HOST:-127.0.0.1}:4318:4318"
+
+volumes:
+  pg_data:
+  chronograph_secrets:

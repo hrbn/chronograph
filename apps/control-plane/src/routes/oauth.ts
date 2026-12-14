@@ -1,7 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import type pg from "pg";
-import { lookupOAuthClient } from "@chronograph/db";
-import type { ChronographMetrics } from "@chronograph/protocol/telemetry";
+import { lookupOAuthClient } from "@hrbn/chronograph-db";
+import type { ChronographMetrics } from "@hrbn/chronograph-protocol/telemetry";
 import { verifyWorkerSecret, type WorkerJwtIssuer } from "../services/jwt-issuer.js";
 
 const DUMMY_SECRET_HASH = `scrypt$00000000000000000000000000000000$${"0".repeat(64)}`;

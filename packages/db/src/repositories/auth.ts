@@ -1,5 +1,5 @@
 import type pg from "pg";
-import type { QueueMode } from "@chronograph/protocol";
+import type { QueueMode } from "@hrbn/chronograph-protocol";
 
 export interface OidcUserLookup {
   userId: string;

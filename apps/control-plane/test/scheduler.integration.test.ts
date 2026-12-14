@@ -10,9 +10,9 @@ import {
   resolveApprovalDecision,
   runMigrations,
   withTenantTx,
-} from "@chronograph/db";
-import { defaultPayloadCodec } from "@chronograph/protocol";
-import { createChronographMetrics } from "@chronograph/protocol/telemetry";
+} from "@hrbn/chronograph-db";
+import { defaultPayloadCodec } from "@hrbn/chronograph-protocol";
+import { createChronographMetrics } from "@hrbn/chronograph-protocol/telemetry";
 import { LeaseReaper } from "../src/scheduler/lease-reaper.js";
 import { SignalSweeper } from "../src/scheduler/signal-sweeper.js";
 import { TimerSweeper } from "../src/scheduler/timer-sweeper.js";

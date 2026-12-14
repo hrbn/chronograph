@@ -1,7 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import type pg from "pg";
-import { getWorkflowRun, listRunEvents, withTenantTx } from "@chronograph/db";
-import { isUuid } from "@chronograph/protocol";
+import { getWorkflowRun, listRunEvents, withTenantTx } from "@hrbn/chronograph-db";
+import { isUuid } from "@hrbn/chronograph-protocol";
 import { ALL_READ_ROLES, enforcePrincipal, type PrincipalResolver } from "../plugins/csrf-rbac.js";
 import type { WakeupBus } from "../services/wakeup.js";
 

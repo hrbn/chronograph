@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import type { WorkflowEvent } from "@chronograph/protocol";
+import type { WorkflowEvent } from "@hrbn/chronograph-protocol";
 import { decodeEventPayload, safeJsonStringify } from "../lib/decodePayload";
 import { ApprovalReceiptCard } from "./ApprovalReceiptCard";
 

@@ -14,8 +14,8 @@ import {
   upsertTenant,
   upsertTenantUser,
   withRoleTx,
-} from "@chronograph/db";
-import { defaultPayloadCodec } from "@chronograph/protocol";
+} from "@hrbn/chronograph-db";
+import { defaultPayloadCodec } from "@hrbn/chronograph-protocol";
 
 const DEMO_TENANT_ID = "00000000-0000-4000-8000-000000000001";
 const DEMO_TENANT_SLUG = "demo-acme";

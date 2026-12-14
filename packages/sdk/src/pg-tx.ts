@@ -4,7 +4,7 @@ import {
   type PayloadCodec,
   type StartRunOutcome,
   type TraceContext,
-} from "@chronograph/protocol";
+} from "@hrbn/chronograph-protocol";
 import { validateStandardSchema, type WorkflowDefinition } from "./define.js";
 
 /**

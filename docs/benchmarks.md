@@ -50,7 +50,7 @@ Immediate deletion of completed `task_queue` rows paired with aggressive per-tab
 
 ## B3 — Replay Depth Scaling (`db_fetch` vs. `js_replay`)
 
-Measures end-to-end history fetch (`run_fork_segments` indexed range join over `workflow_events`) versus pure JavaScript microtask-quiescence deterministic replay (`@chronograph/core`) from 10 to 5,000 steps.
+Measures end-to-end history fetch (`run_fork_segments` indexed range join over `workflow_events`) versus pure JavaScript microtask-quiescence deterministic replay (`@hrbn/chronograph-core`) from 10 to 5,000 steps.
 
 | Steps | Total Events | DB Fetch p50 (ms) | DB Fetch p95 (ms) | HTTP Fetch p95 (ms) | JS Replay p50 (ms) | JS Replay p95 (ms) | Total Replay p95 (ms) |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -102,10 +102,10 @@ Measures end-to-end history fetch (`run_fork_segments` indexed range join over `
 ./infra/scripts/bootstrap-floci.sh
 
 # 2. Run suites B1 through B5 (or b2:smoke for 2-minute bloat verification)
-pnpm --filter @chronograph/bench run b1
-pnpm --filter @chronograph/bench run b2:smoke
-pnpm --filter @chronograph/bench run b3
-pnpm --filter @chronograph/bench run b4
-pnpm --filter @chronograph/bench run b5
-pnpm --filter @chronograph/bench run report
+pnpm --filter @hrbn/chronograph-bench run b1
+pnpm --filter @hrbn/chronograph-bench run b2:smoke
+pnpm --filter @hrbn/chronograph-bench run b3
+pnpm --filter @hrbn/chronograph-bench run b4
+pnpm --filter @hrbn/chronograph-bench run b5
+pnpm --filter @hrbn/chronograph-bench run report
 ```

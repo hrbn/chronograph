@@ -12,7 +12,7 @@ import {
   type SerializedErrorEnvelope,
   type WorkflowCommand,
   type WorkflowEvent,
-} from "@chronograph/protocol";
+} from "@hrbn/chronograph-protocol";
 import { CommandIdScope } from "./command-id.js";
 import {
   ContinueAsNewSignal,

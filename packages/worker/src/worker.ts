@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { replayWorkflowTurn } from "@chronograph/core";
+import { replayWorkflowTurn } from "@hrbn/chronograph-core";
 import {
   defaultPayloadCodec,
   NonRetryableError,
@@ -8,14 +8,14 @@ import {
   type PayloadCodec,
   type QueueMode,
   type TaskType,
-} from "@chronograph/protocol";
+} from "@hrbn/chronograph-protocol";
 import {
   getTracer,
   injectTraceContext,
   withLinkedSpan,
   type ChronographMetrics,
-} from "@chronograph/protocol/telemetry";
-import type { AnyActivityDefinition, AnyWorkflowDefinition } from "@chronograph/sdk";
+} from "@hrbn/chronograph-protocol/telemetry";
+import type { AnyActivityDefinition, AnyWorkflowDefinition } from "@hrbn/chronograph-sdk";
 import { executeActivityTask } from "./activity-runner.js";
 import type { WorkerTransport } from "./transport.js";
 

@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import { Redis } from "ioredis";
-import type { ChronographMetrics } from "@chronograph/protocol/telemetry";
+import type { ChronographMetrics } from "@hrbn/chronograph-protocol/telemetry";
 
 const SLIDING_WINDOW_LUA = `
   local key = KEYS[1]

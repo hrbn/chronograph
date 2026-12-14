@@ -3,7 +3,7 @@ import {
   type PayloadCodec,
   type TraceContext,
   type WorkflowRunSummary,
-} from "@chronograph/protocol";
+} from "@hrbn/chronograph-protocol";
 import { validateStandardSchema, type WorkflowDefinition } from "./define.js";
 
 export interface ChronographClientOAuth2Options {

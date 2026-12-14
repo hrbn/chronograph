@@ -1,5 +1,5 @@
 {
-  "name": "@chronograph/bench",
+  "name": "@hrbn/chronograph-bench",
   "version": "0.1.0",
   "private": true,
   "type": "module",
@@ -16,12 +16,12 @@
   },
   "dependencies": {
     "@aws-sdk/client-ecs": "^3.777.0",
-    "@chronograph/control-plane": "workspace:*",
-    "@chronograph/core": "workspace:*",
-    "@chronograph/db": "workspace:*",
-    "@chronograph/protocol": "workspace:*",
-    "@chronograph/sdk": "workspace:*",
-    "@chronograph/worker": "workspace:*",
+    "@hrbn/chronograph-control-plane": "workspace:*",
+    "@hrbn/chronograph-core": "workspace:*",
+    "@hrbn/chronograph-db": "workspace:*",
+    "@hrbn/chronograph-protocol": "workspace:*",
+    "@hrbn/chronograph-sdk": "workspace:*",
+    "@hrbn/chronograph-worker": "workspace:*",
     "pg": "^8.14.1",
     "zod": "^4.0.0"
   },

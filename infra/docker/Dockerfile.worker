@@ -5,16 +5,19 @@ WORKDIR /app
 RUN npm install -g pnpm@12.29.0
 
 FROM base AS builder
+ARG WORKER_DIR=apps/demo-worker
+ARG WORKER_PACKAGE=@hrbn/chronograph-demo-worker
+
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml turbo.json tsconfig.base.json ./
 COPY packages/protocol ./packages/protocol
 COPY packages/core ./packages/core
 COPY packages/sdk ./packages/sdk
 COPY packages/worker ./packages/worker
-COPY apps/demo-worker ./apps/demo-worker
+COPY ${WORKER_DIR} ./${WORKER_DIR}
 
-RUN pnpm install --frozen-lockfile --filter @chronograph/demo-worker...
-RUN pnpm --filter @chronograph/demo-worker... build
-RUN pnpm --filter @chronograph/demo-worker --prod deploy --legacy /deploy
+RUN pnpm install --frozen-lockfile --filter "${WORKER_PACKAGE}..."
+RUN pnpm --filter "${WORKER_PACKAGE}..." build
+RUN pnpm --filter "${WORKER_PACKAGE}" --prod deploy --legacy /deploy
 
 FROM node:22-alpine AS runner
 WORKDIR /app

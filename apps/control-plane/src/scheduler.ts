@@ -1,12 +1,12 @@
 import { pathToFileURL } from "node:url";
 import Fastify, { type FastifyInstance } from "fastify";
 import type pg from "pg";
-import { createPgPool, setDbPoolWaitObserver, type WakeupHint } from "@chronograph/db";
+import { createPgPool, setDbPoolWaitObserver, type WakeupHint } from "@hrbn/chronograph-db";
 import {
   createChronographMetrics,
   initOtelSdk,
   type ChronographMetrics,
-} from "@chronograph/protocol/telemetry";
+} from "@hrbn/chronograph-protocol/telemetry";
 import { loadSchedulerConfig, type SchedulerConfig } from "./config.js";
 import { registerHealthRoutes } from "./routes/health.js";
 import { LeaseReaper } from "./scheduler/lease-reaper.js";

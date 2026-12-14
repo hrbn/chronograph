@@ -1,5 +1,5 @@
 {
-  "name": "@chronograph/db",
+  "name": "@hrbn/chronograph-db",
   "version": "0.1.0",
   "private": true,
   "type": "module",
@@ -18,7 +18,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@chronograph/protocol": "workspace:*",
+    "@hrbn/chronograph-protocol": "workspace:*",
     "kysely": "^0.29.10",
     "pg": "^8.14.1"
   },

@@ -2,9 +2,9 @@ import type { FastifyReply, FastifyRequest } from "fastify";
 import { jwtVerify, SignJWT } from "jose";
 import type pg from "pg";
 import { z } from "zod";
-import { getUserRoles, lookupApiKey, touchApiKeyLastUsed, withTenantTx } from "@chronograph/db";
-import { isUuid, TENANT_ROLES, type TenantRole } from "@chronograph/protocol";
-import type { ChronographMetrics } from "@chronograph/protocol/telemetry";
+import { getUserRoles, lookupApiKey, touchApiKeyLastUsed, withTenantTx } from "@hrbn/chronograph-db";
+import { isUuid, TENANT_ROLES, type TenantRole } from "@hrbn/chronograph-protocol";
+import type { ChronographMetrics } from "@hrbn/chronograph-protocol/telemetry";
 import type { ControlPlaneConfig } from "../config.js";
 import { verifyWorkerSecret, type WorkerJwtIssuer } from "../services/jwt-issuer.js";
 

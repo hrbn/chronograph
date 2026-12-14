@@ -8,7 +8,7 @@ import {
   createPgPool,
   runMigrations,
   withTenantTx,
-} from "@chronograph/db";
+} from "@hrbn/chronograph-db";
 import { loadConfig } from "../src/config.js";
 import { computeWebhookSignature } from "../src/routes/webhooks.js";
 import { buildControlPlaneServer } from "../src/server.js";

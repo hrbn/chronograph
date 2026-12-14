@@ -117,7 +117,7 @@ export function renderBenchmarksMarkdown(bundle: BenchmarkBundle): string {
     lines.push("## B3 — Replay Depth Scaling (`db_fetch` vs. `js_replay`)");
     lines.push("");
     lines.push(
-      "Measures end-to-end history fetch (`run_fork_segments` indexed range join over `workflow_events`) versus pure JavaScript microtask-quiescence deterministic replay (`@chronograph/core`) from 10 to 5,000 steps.",
+      "Measures end-to-end history fetch (`run_fork_segments` indexed range join over `workflow_events`) versus pure JavaScript microtask-quiescence deterministic replay (`@hrbn/chronograph-core`) from 10 to 5,000 steps.",
     );
     lines.push("");
     lines.push(
@@ -208,12 +208,12 @@ export function renderBenchmarksMarkdown(bundle: BenchmarkBundle): string {
   lines.push("./infra/scripts/bootstrap-floci.sh");
   lines.push("");
   lines.push("# 2. Run suites B1 through B5 (or b2:smoke for 2-minute bloat verification)");
-  lines.push("pnpm --filter @chronograph/bench run b1");
-  lines.push("pnpm --filter @chronograph/bench run b2:smoke");
-  lines.push("pnpm --filter @chronograph/bench run b3");
-  lines.push("pnpm --filter @chronograph/bench run b4");
-  lines.push("pnpm --filter @chronograph/bench run b5");
-  lines.push("pnpm --filter @chronograph/bench run report");
+  lines.push("pnpm --filter @hrbn/chronograph-bench run b1");
+  lines.push("pnpm --filter @hrbn/chronograph-bench run b2:smoke");
+  lines.push("pnpm --filter @hrbn/chronograph-bench run b3");
+  lines.push("pnpm --filter @hrbn/chronograph-bench run b4");
+  lines.push("pnpm --filter @hrbn/chronograph-bench run b5");
+  lines.push("pnpm --filter @hrbn/chronograph-bench run report");
   lines.push("```");
   lines.push("");
 
