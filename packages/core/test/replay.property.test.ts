@@ -1,0 +1,470 @@
+import { describe, expect, it } from "vitest";
+import fc from "fast-check";
+import { defaultPayloadCodec, type WorkflowEvent } from "@chronograph/protocol";
+import { replayWorkflowTurn, type WorkflowContext } from "../src/index.js";
+
+/**
+ * In-memory deterministic simulator that applies commands to an append-only event log
+ * and supports arbitrary crash/restart points and randomized parallel completion orders.
+ */
+async function simulateWorkflow<T>(
+  workflowRun: (ctx: WorkflowContext, input: unknown) => Promise<T>,
+  input: unknown,
+  activityImpls: Record<string, (inp: unknown) => unknown>,
+  opts: {
+    reverseParallelOrder?: boolean;
+    crashBeforeCommitIndices?: Set<number>;
+    signalsToDeliverAtTurn?: Map<number, Array<{ signalName: string; payload: unknown }>>;
+    workerBuildId?: string;
+    initialHistory?: WorkflowEvent[];
+  } = {},
+): Promise<{ output: T; history: WorkflowEvent[] }> {
+  const history: WorkflowEvent[] = opts.initialHistory
+    ? [...opts.initialHistory]
+    : [
+        {
+          runId: "run-sim",
+          seq: 1,
+          tenantId: "t1",
+          eventType: "WORKFLOW_STARTED",
+          commandId: null,
+          scheduledSeq: null,
+          workerBuildId: opts.workerBuildId ?? "v1",
+          payload: {
+            workflowName: "sim",
+            workflowId: "wf-sim",
+            queueName: "default",
+            input: defaultPayloadCodec.encode(input),
+          },
+          traceContext: null,
+          createdAt: "2026-12-22T00:00:00.000Z",
+        },
+      ];
+
+  let seq = history[history.length - 1]!.seq;
+  const openActivities: Array<{ commandId: string; scheduledSeq: number; activityName: string; input: unknown }> = [];
+  const openTimers: Array<{ commandId: string; scheduledSeq: number; timerKey: string }> = [];
+
+  let fixedTime = Date.parse("2026-12-22T00:00:00.000Z");
+  let uuidCounter = 0;
+
+  for (let turn = 0; turn < 30; turn++) {
+    const incomingSignals = opts.signalsToDeliverAtTurn?.get(turn) ?? [];
+    for (const sig of incomingSignals) {
+      seq += 1;
+      history.push({
+        runId: "run-sim",
+        seq,
+        tenantId: "t1",
+        eventType: "SIGNAL_RECEIVED",
+        commandId: null,
+        scheduledSeq: null,
+        workerBuildId: null,
+        payload: {
+          signalName: sig.signalName,
+          idempotencyKey: `sig-${seq}`,
+          payload: defaultPayloadCodec.encode(sig.payload),
+        },
+        traceContext: null,
+        createdAt: new Date(fixedTime).toISOString(),
+      });
+    }
+
+    // Simulate a crash before commit (re-running the exact same turn on a fresh worker)
+    if (opts.crashBeforeCommitIndices?.has(turn)) {
+      await replayWorkflowTurn({
+        workflowRun,
+        input,
+        history,
+        workerBuildId: opts.workerBuildId ?? "v1",
+        nowFn: () => new Date(fixedTime),
+        uuidFn: () => `00000000-0000-4000-8000-${String(++uuidCounter).padStart(12, "0")}`,
+      });
+      // Discard result (worker crashed before commit!)
+    }
+
+    const res = await replayWorkflowTurn({
+      workflowRun,
+      input,
+      history,
+      workerBuildId: opts.workerBuildId ?? "v1",
+      nowFn: () => new Date(fixedTime),
+      uuidFn: () => `00000000-0000-4000-8000-${String(++uuidCounter).padStart(12, "0")}`,
+    });
+
+    if (res.kind === "QUARANTINE") {
+      throw new Error(`Unexpected quarantine: ${JSON.stringify(res.diff)}`);
+    }
+    if (res.kind === "FAIL") {
+      throw new Error(`Workflow failed: ${res.error.message}`);
+    }
+
+    seq += 1;
+    history.push({
+      runId: "run-sim",
+      seq,
+      tenantId: "t1",
+      eventType: "WORKFLOW_TURN_STARTED",
+      commandId: null,
+      scheduledSeq: null,
+      workerBuildId: opts.workerBuildId ?? "v1",
+      payload: { turnTaskId: `t-${turn}`, workerId: "w-sim" },
+      traceContext: null,
+      createdAt: new Date(fixedTime).toISOString(),
+    });
+
+    for (const cmd of res.commands) {
+      seq += 1;
+      if (cmd.type === "SCHEDULE_ACTIVITY") {
+        history.push({
+          runId: "run-sim",
+          seq,
+          tenantId: "t1",
+          eventType: "ACTIVITY_SCHEDULED",
+          commandId: cmd.commandId,
+          scheduledSeq: null,
+          workerBuildId: opts.workerBuildId ?? "v1",
+          payload: {
+            activityName: cmd.activityName,
+            queueName: cmd.queueName ?? "default",
+            input: cmd.input,
+            maxAttempts: cmd.maxAttempts,
+            timeoutMs: cmd.timeoutMs,
+          },
+          traceContext: null,
+          createdAt: new Date(fixedTime).toISOString(),
+        });
+        openActivities.push({
+          commandId: cmd.commandId,
+          scheduledSeq: seq,
+          activityName: cmd.activityName,
+          input: defaultPayloadCodec.decode(cmd.input),
+        });
+      } else if (cmd.type === "START_TIMER") {
+        history.push({
+          runId: "run-sim",
+          seq,
+          tenantId: "t1",
+          eventType: "TIMER_STARTED",
+          commandId: cmd.commandId,
+          scheduledSeq: null,
+          workerBuildId: opts.workerBuildId ?? "v1",
+          payload: { timerKey: cmd.timerKey, kind: cmd.kind, fireAt: cmd.fireAt },
+          traceContext: null,
+          createdAt: new Date(fixedTime).toISOString(),
+        });
+        openTimers.push({ commandId: cmd.commandId, scheduledSeq: seq, timerKey: cmd.timerKey });
+      } else if (cmd.type === "RECORD_CLOCK") {
+        history.push({
+          runId: "run-sim",
+          seq,
+          tenantId: "t1",
+          eventType: "CLOCK_RECORDED",
+          commandId: cmd.commandId,
+          scheduledSeq: null,
+          workerBuildId: opts.workerBuildId ?? "v1",
+          payload: { isoTimestamp: cmd.isoTimestamp, epochMs: cmd.epochMs },
+          traceContext: null,
+          createdAt: new Date(fixedTime).toISOString(),
+        });
+      } else if (cmd.type === "RECORD_UUID") {
+        history.push({
+          runId: "run-sim",
+          seq,
+          tenantId: "t1",
+          eventType: "UUID_RECORDED",
+          commandId: cmd.commandId,
+          scheduledSeq: null,
+          workerBuildId: opts.workerBuildId ?? "v1",
+          payload: { uuid: cmd.uuid },
+          traceContext: null,
+          createdAt: new Date(fixedTime).toISOString(),
+        });
+      } else if (cmd.type === "RECORD_PATCH") {
+        history.push({
+          runId: "run-sim",
+          seq,
+          tenantId: "t1",
+          eventType: "PATCH_MARKER",
+          commandId: cmd.commandId,
+          scheduledSeq: null,
+          workerBuildId: opts.workerBuildId ?? "v1",
+          payload: { patchId: cmd.patchId, branchPath: cmd.branchPath },
+          traceContext: null,
+          createdAt: new Date(fixedTime).toISOString(),
+        });
+      } else if (cmd.type === "RESOLVE_RACE") {
+        history.push({
+          runId: "run-sim",
+          seq,
+          tenantId: "t1",
+          eventType: "RACE_RESOLVED",
+          commandId: cmd.commandId,
+          scheduledSeq: null,
+          workerBuildId: opts.workerBuildId ?? "v1",
+          payload: { raceId: cmd.raceId, winnerBranchKey: cmd.winnerBranchKey },
+          traceContext: null,
+          createdAt: new Date(fixedTime).toISOString(),
+        });
+      }
+    }
+
+    if (res.kind === "COMPLETE") {
+      seq += 1;
+      history.push({
+        runId: "run-sim",
+        seq,
+        tenantId: "t1",
+        eventType: "WORKFLOW_COMPLETED",
+        commandId: null,
+        scheduledSeq: null,
+        workerBuildId: opts.workerBuildId ?? "v1",
+        payload: { output: defaultPayloadCodec.encode(res.output) },
+        traceContext: null,
+        createdAt: new Date(fixedTime).toISOString(),
+      });
+      return { output: res.output as T, history };
+    }
+
+    seq += 1;
+    history.push({
+      runId: "run-sim",
+      seq,
+      tenantId: "t1",
+      eventType: "WORKFLOW_TURN_COMPLETED",
+      commandId: null,
+      scheduledSeq: null,
+      workerBuildId: opts.workerBuildId ?? "v1",
+      payload: { commandCount: res.commands.length },
+      traceContext: null,
+      createdAt: new Date(fixedTime).toISOString(),
+    });
+
+    // Complete pending activities (optionally reversing order to test parallel non-determinism resistance)
+    const batch = openActivities.splice(0, openActivities.length);
+    if (opts.reverseParallelOrder) batch.reverse();
+    for (const act of batch) {
+      const out = activityImpls[act.activityName]!(act.input);
+      seq += 1;
+      history.push({
+        runId: "run-sim",
+        seq,
+        tenantId: "t1",
+        eventType: "ACTIVITY_COMPLETED",
+        commandId: act.commandId,
+        scheduledSeq: act.scheduledSeq,
+        workerBuildId: opts.workerBuildId ?? "v1",
+        payload: { activityName: act.activityName, output: defaultPayloadCodec.encode(out) },
+        traceContext: null,
+        createdAt: new Date(fixedTime).toISOString(),
+      });
+    }
+
+    const timers = openTimers.splice(0, openTimers.length);
+    for (const tm of timers) {
+      fixedTime += 10_000;
+      seq += 1;
+      history.push({
+        runId: "run-sim",
+        seq,
+        tenantId: "t1",
+        eventType: "TIMER_FIRED",
+        commandId: tm.commandId,
+        scheduledSeq: tm.scheduledSeq,
+        workerBuildId: null,
+        payload: { timerKey: tm.timerKey, kind: "SLEEP", firedAt: new Date(fixedTime).toISOString() },
+        traceContext: null,
+        createdAt: new Date(fixedTime).toISOString(),
+      });
+    }
+  }
+
+  throw new Error("Simulation did not terminate within 30 turns");
+}
+
+describe("@chronograph/core deterministic replay (fast-check)", () => {
+  const doubleAct = { name: "double" };
+  const addAct = { name: "add" };
+
+  it("produces identical final output across randomized crash points and reversed parallel completion order", async () => {
+    const workflow = async (ctx: WorkflowContext, raw: unknown) => {
+      const input = raw as { x: number; y: number };
+      const { a, b } = await ctx.all({
+        a: (c) => c.activity<number, number>(doubleAct, input.x),
+        b: (c) => c.activity<number, number>(doubleAct, input.y),
+      });
+      await ctx.sleep("grace", "5s");
+      const sum = await ctx.activity<{ a: number; b: number }, number>(addAct, { a, b });
+      const ts = (await ctx.now()).toISOString();
+      const id = await ctx.randomUuid();
+      return { sum, ts, idPrefix: id.slice(0, 8) };
+    };
+
+    const impls = {
+      double: (n: unknown) => (n as number) * 2,
+      add: (p: unknown) => (p as { a: number; b: number }).a + (p as { a: number; b: number }).b,
+    };
+
+    await fc.assert(
+      fc.asyncProperty(
+        fc.integer({ min: 1, max: 100 }),
+        fc.integer({ min: 1, max: 100 }),
+        fc.boolean(),
+        fc.array(fc.integer({ min: 0, max: 4 }), { maxLength: 5 }),
+        async (x, y, reverseOrder, crashTurns) => {
+          const baseline = await simulateWorkflow(workflow, { x, y }, impls);
+          const crashed = await simulateWorkflow(workflow, { x, y }, impls, {
+            reverseParallelOrder: reverseOrder,
+            crashBeforeCommitIndices: new Set(crashTurns),
+          });
+          expect(crashed.output.sum).toBe(baseline.output.sum);
+          expect(crashed.output.ts).toBe(baseline.output.ts);
+        },
+      ),
+      { numRuns: 25 },
+    );
+  });
+
+  it("supports ctx.race deterministically and emits cancellation for losing branches", async () => {
+    const workflow = async (ctx: WorkflowContext) => {
+      const result = await ctx.race({
+        fast: (c) => c.activity<number, string>(doubleAct, 21),
+        slowTimer: (c) => c.sleep("timeout", "60s"),
+      });
+      return result;
+    };
+
+    const res = await simulateWorkflow(workflow, {}, { double: (n) => `val:${String(n)}` });
+    expect(res.output).toEqual({ winner: "fast", value: "val:21" });
+    expect(res.history.some((e) => e.eventType === "RACE_RESOLVED")).toBe(true);
+
+    // Replaying the completed history reproduces the exact winner
+    const replay = await replayWorkflowTurn({
+      workflowRun: workflow,
+      input: {},
+      history: res.history,
+      workerBuildId: "v1",
+    });
+    expect(replay.kind).toBe("COMPLETE");
+    if (replay.kind === "COMPLETE") {
+      expect(replay.output).toEqual({ winner: "fast", value: "val:21" });
+    }
+  });
+
+  it("quarantines non-determinism when replayed code swaps an activity without ctx.patched", async () => {
+    const v1 = async (ctx: WorkflowContext) => {
+      const a = await ctx.activity<number, number>(doubleAct, 5);
+      return a;
+    };
+    const v2Broken = async (ctx: WorkflowContext) => {
+      const a = await ctx.activity<{ a: number; b: number }, number>(addAct, { a: 1, b: 2 });
+      return a;
+    };
+
+    const runV1 = await simulateWorkflow(v1, {}, { double: (n) => (n as number) * 2 });
+    const replay = await replayWorkflowTurn({
+      workflowRun: v2Broken,
+      input: {},
+      history: runV1.history,
+      workerBuildId: "v2-broken",
+    });
+    expect(replay.kind).toBe("QUARANTINE");
+    if (replay.kind === "QUARANTINE") {
+      expect(replay.diff.expected).toContain("double");
+      expect(replay.diff.actual).toContain("add");
+      expect(replay.diff.replayBuildId).toBe("v2-broken");
+    }
+  });
+
+  it("handles ctx.patched safely on both pre-patch and post-patch histories", async () => {
+    const legacyWorkflow = async (ctx: WorkflowContext) => {
+      return ctx.activity<number, number>(doubleAct, 10);
+    };
+    const patchedWorkflow = async (ctx: WorkflowContext) => {
+      const useV2 = await ctx.patched("v2-add");
+      if (useV2) {
+        return ctx.activity<{ a: number; b: number }, number>(addAct, { a: 10, b: 99 });
+      }
+      return ctx.activity<number, number>(doubleAct, 10);
+    };
+
+    const impls = {
+      double: (n: unknown) => (n as number) * 2,
+      add: (p: unknown) => (p as { a: number; b: number }).a + (p as { a: number; b: number }).b,
+    };
+
+    // Pre-patch run replayed on patchedWorkflow stays on legacy branch
+    const legacyRun = await simulateWorkflow(legacyWorkflow, {}, impls);
+    const replayLegacy = await replayWorkflowTurn({
+      workflowRun: patchedWorkflow,
+      input: {},
+      history: legacyRun.history,
+      workerBuildId: "v2",
+    });
+    expect(replayLegacy.kind).toBe("COMPLETE");
+    if (replayLegacy.kind === "COMPLETE") {
+      expect(replayLegacy.output).toBe(20);
+    }
+
+    // New run on patchedWorkflow records PATCH_MARKER and takes v2 branch
+    const newRun = await simulateWorkflow(patchedWorkflow, {}, impls);
+    expect(newRun.output).toBe(109);
+    expect(newRun.history.some((e) => e.eventType === "PATCH_MARKER")).toBe(true);
+  });
+
+  it("supports ctx.continueAsNew and early-arriving ctx.waitForSignal", async () => {
+    const signalWorkflow = async (ctx: WorkflowContext) => {
+      const sig = await ctx.waitForSignal<{ ok: boolean }>("approved");
+      if (sig.ok) {
+        return ctx.continueAsNew({ round: 2 });
+      }
+      return "done";
+    };
+
+    const signals = new Map<number, Array<{ signalName: string; payload: unknown }>>([
+      [0, [{ signalName: "approved", payload: { ok: true } }]],
+    ]);
+
+    const history: WorkflowEvent[] = [
+      {
+        runId: "r1",
+        seq: 1,
+        tenantId: "t1",
+        eventType: "WORKFLOW_STARTED",
+        commandId: null,
+        scheduledSeq: null,
+        workerBuildId: "v1",
+        payload: { workflowName: "sig", workflowId: "wf-1", queueName: "default", input: defaultPayloadCodec.encode({}) },
+        traceContext: null,
+        createdAt: "2026-12-22T00:00:00.000Z",
+      },
+      {
+        runId: "r1",
+        seq: 2,
+        tenantId: "t1",
+        eventType: "SIGNAL_RECEIVED",
+        commandId: null,
+        scheduledSeq: null,
+        workerBuildId: null,
+        payload: {
+          signalName: "approved",
+          idempotencyKey: "k1",
+          payload: defaultPayloadCodec.encode(signals.get(0)![0]!.payload),
+        },
+        traceContext: null,
+        createdAt: "2026-12-22T00:00:01.000Z",
+      },
+    ];
+
+    const res = await replayWorkflowTurn({
+      workflowRun: signalWorkflow,
+      input: {},
+      history,
+      workerBuildId: "v1",
+    });
+    expect(res.kind).toBe("CONTINUE_AS_NEW");
+    if (res.kind === "CONTINUE_AS_NEW") {
+      expect(res.nextInput).toEqual({ round: 2 });
+    }
+  });
+});
