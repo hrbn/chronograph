@@ -5,7 +5,7 @@ import {
   withLinkedSpan,
   type ChronographMetrics,
 } from "@chronograph/protocol/telemetry";
-import { sleepAbortable } from "./sleep.js";
+import { PeriodicSweeper } from "./periodic-sweeper.js";
 
 export interface TimerSweeperOptions {
   pool: pg.Pool;
@@ -17,27 +17,24 @@ export interface TimerSweeperOptions {
   onError?: (err: unknown) => void;
 }
 
-export class TimerSweeper {
+export class TimerSweeper extends PeriodicSweeper {
   private readonly pool: pg.Pool;
   private readonly metrics: ChronographMetrics;
   private readonly batchSize: number;
   private readonly minIdleMs: number;
   private readonly maxIdleMs: number;
   private readonly onWakeups: (wakeups: WakeupHint[]) => void | Promise<void>;
-  private readonly onError: (err: unknown) => void;
-
-  private running = false;
-  private abortController: AbortController | null = null;
-  private loopPromise: Promise<void> | null = null;
+  private idleMs: number;
 
   constructor(opts: TimerSweeperOptions) {
+    super(opts.onError);
     this.pool = opts.pool;
     this.metrics = opts.metrics;
     this.batchSize = opts.batchSize ?? 100;
     this.minIdleMs = opts.minIdleMs ?? 250;
     this.maxIdleMs = opts.maxIdleMs ?? 1_000;
+    this.idleMs = this.minIdleMs;
     this.onWakeups = opts.onWakeups ?? (() => {});
-    this.onError = opts.onError ?? (() => {});
   }
 
   async runOnce(): Promise<{ firedCount: number; candidateCount: number; maxLagMs: number }> {
@@ -71,43 +68,22 @@ export class TimerSweeper {
     };
   }
 
-  start(): void {
-    if (this.running) return;
-    this.running = true;
-    this.abortController = new AbortController();
-    this.loopPromise = this.loop(this.abortController.signal);
-  }
-
-  async stop(): Promise<void> {
-    if (!this.running) return;
-    this.running = false;
-    this.abortController?.abort();
-    await this.loopPromise;
-    this.loopPromise = null;
-    this.abortController = null;
-  }
-
-  private async loop(signal: AbortSignal): Promise<void> {
-    let idleMs = this.minIdleMs;
-    while (!signal.aborted) {
-      try {
-        const res = await this.runOnce();
-        if (res.candidateCount >= this.batchSize) {
-          idleMs = this.minIdleMs;
-          continue;
-        }
-        if (res.firedCount > 0) {
-          idleMs = this.minIdleMs;
-        } else {
-          idleMs = Math.min(this.maxIdleMs, Math.floor(idleMs * 2));
-        }
-      } catch (err) {
-        if (!signal.aborted) {
-          this.onError(err);
-        }
-        idleMs = this.maxIdleMs;
-      }
-      await sleepAbortable(idleMs, signal);
+  protected async tick(): Promise<number> {
+    const res = await this.runOnce();
+    if (res.candidateCount >= this.batchSize) {
+      this.idleMs = this.minIdleMs;
+      return 0;
     }
+    if (res.firedCount > 0) {
+      this.idleMs = this.minIdleMs;
+    } else {
+      this.idleMs = Math.min(this.maxIdleMs, Math.floor(this.idleMs * 2));
+    }
+    return this.idleMs;
+  }
+
+  protected override onTickError(): number {
+    this.idleMs = this.maxIdleMs;
+    return this.maxIdleMs;
   }
 }

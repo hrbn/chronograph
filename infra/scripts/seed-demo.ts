@@ -6,7 +6,7 @@ import {
   InitiateAuthCommand,
 } from "@aws-sdk/client-cognito-identity-provider";
 import { hashWorkerSecret } from "@chronograph/control-plane";
-import { createPgPool, runMigrations } from "@chronograph/db";
+import { createPgPool, runMigrations, startWorkflowRun } from "@chronograph/db";
 import { defaultPayloadCodec } from "@chronograph/protocol";
 
 const DEMO_TENANT_ID = "00000000-0000-4000-8000-000000000001";
@@ -221,10 +221,15 @@ async function main(): Promise<void> {
       },
     ];
     for (const s of seedRuns) {
-      await pool.query(
-        "SELECT run_id, outcome FROM chronograph.start_run_v1($1, 'default', 'vendor-payout', $2, 'payments', $3, $4::jsonb, NULL)",
-        [DEMO_TENANT_ID, s.workflowId, s.idem, JSON.stringify(defaultPayloadCodec.encode(s.input))],
-      );
+      await startWorkflowRun(pool, {
+        tenantId: DEMO_TENANT_ID,
+        namespace: "default",
+        workflowName: "vendor-payout",
+        workflowId: s.workflowId,
+        queueName: "payments",
+        idempotencyKey: s.idem,
+        input: defaultPayloadCodec.encode(s.input),
+      });
     }
 
     console.log("==> Seed complete!");

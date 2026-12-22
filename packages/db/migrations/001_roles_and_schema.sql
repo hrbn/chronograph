@@ -16,8 +16,12 @@ END
 $$;
 
 CREATE SCHEMA IF NOT EXISTS chronograph;
+ALTER SCHEMA chronograph OWNER TO chronograph_migrator;
+GRANT USAGE, CREATE ON SCHEMA chronograph TO chronograph_system;
+GRANT chronograph_system TO chronograph_migrator;
 
 CREATE TABLE IF NOT EXISTS chronograph.schema_migrations (
   version    TEXT PRIMARY KEY,
   applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+ALTER TABLE chronograph.schema_migrations OWNER TO chronograph_migrator;

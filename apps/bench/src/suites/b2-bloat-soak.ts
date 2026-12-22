@@ -4,6 +4,7 @@ import {
   claimTaskBatch,
   completeActivityTask,
   completeWorkflowTurn,
+  startWorkflowRun,
   withTenantTx,
 } from "@chronograph/db";
 import { defaultPayloadCodec } from "@chronograph/protocol";
@@ -47,7 +48,6 @@ export async function runB2BloatSoak(opts: {
   const targetTps = opts.targetTransitionsPerSec ?? 300;
   const queueName = `bench-b2-${randomUUID().slice(0, 6)}`;
   const payload = defaultPayloadCodec.encode({ soak: true, data: "b2".repeat(200) });
-  const payloadStr = JSON.stringify(payload);
 
   const startMs = Date.now();
   const endMs = startMs + opts.durationSeconds * 1_000;
@@ -122,10 +122,15 @@ export async function runB2BloatSoak(opts: {
     while (Date.now() < endMs) {
       const wfId = `b2-${idx}-${randomUUID().slice(0, 8)}`;
       const t0 = performance.now();
-      await opts.apiPool.query(
-        "SELECT run_id FROM chronograph.start_run_v1($1, 'default', 'bench-soak', $2, $3, $4, $5::jsonb, NULL)",
-        [opts.tenantId, wfId, queueName, `idem-${wfId}`, payloadStr],
-      );
+      await startWorkflowRun(opts.apiPool, {
+        tenantId: opts.tenantId,
+        namespace: "default",
+        workflowName: "bench-soak",
+        workflowId: wfId,
+        queueName,
+        idempotencyKey: `idem-${wfId}`,
+        input: payload,
+      });
       windowLatencies.push(performance.now() - t0);
       totalTransitions += 1;
       windowTransitions += 1;

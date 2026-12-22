@@ -2,15 +2,19 @@ import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import type pg from "pg";
 import { z } from "zod";
-import { lookupTenantWebhook, withTenantTx } from "@chronograph/db";
-import { coerceEncodedPayload } from "@chronograph/protocol";
+import {
+  findActiveLiveRunByWorkflowId,
+  lookupTenantWebhook,
+  signalWorkflowRun,
+  withTenantTx,
+} from "@chronograph/db";
+import { coerceEncodedPayload, PayloadTooLargeError } from "@chronograph/protocol";
 import {
   getTracer,
   injectTraceContext,
   withLinkedSpan,
   type ChronographMetrics,
 } from "@chronograph/protocol/telemetry";
-import type { RedisCoordinator } from "../services/redis.js";
 import type { WakeupBus } from "../services/wakeup.js";
 
 const MAX_REPLAY_WINDOW_SECONDS = 300; // 5 minutes
@@ -26,7 +30,6 @@ export interface WebhookRoutesDeps {
   apiPool: pg.Pool;
   wakeupBus: WakeupBus;
   metrics: ChronographMetrics;
-  redis?: RedisCoordinator;
   rateLimitPerMin?: number;
   nowSeconds?: () => number;
 }
@@ -70,7 +73,26 @@ export function registerWebhookRoutes(app: FastifyInstance, deps: WebhookRoutesD
     scoped.post<{
       Params: { tenantSlug: string; workflowId: string };
       Body: { rawBody: string; parsed: unknown };
-    }>("/v1/webhooks/:tenantSlug/signals/:workflowId", async (req, reply) => {
+    }>(
+      "/v1/webhooks/:tenantSlug/signals/:workflowId",
+      {
+        config: {
+          rateLimit: {
+            max: deps.rateLimitPerMin ?? 60,
+            timeWindow: 60_000,
+            allowList: [],
+            keyGenerator: (req) => {
+              const params = req.params as { tenantSlug?: string } | undefined;
+              return `webhook:${params?.tenantSlug ?? req.ip}`;
+            },
+            errorResponseBuilder: (_req, ctx) => ({
+              statusCode: ctx.statusCode,
+              error: "Webhook rate limit exceeded",
+            }),
+          },
+        },
+      },
+      async (req, reply) => {
       const tsHeader = req.headers["x-chronograph-timestamp"];
       const sigHeader = req.headers["x-chronograph-signature"];
       const idemHeader = req.headers["x-chronograph-idempotency-key"];
@@ -101,17 +123,6 @@ export function registerWebhookRoutes(app: FastifyInstance, deps: WebhookRoutesD
         return reply.code(401).send({ error: "Webhook secret is not configured for tenant" });
       }
 
-      if (deps.redis) {
-        const rl = await deps.redis.checkRateLimit(
-          `webhook:${tenant.tenantId}`,
-          deps.rateLimitPerMin ?? 60,
-          60_000,
-        );
-        if (!rl.allowed) {
-          return reply.code(429).send({ error: "Webhook rate limit exceeded" });
-        }
-      }
-
       const rawBody = req.body?.rawBody ?? "";
       if (!verifyHmacSignature(tenant.webhookSecret, tsHeader, rawBody, sigHeader)) {
         deps.metrics.authFailuresTotal.inc({ status: "401", error_class: "WEBHOOK_INVALID_SIGNATURE" });
@@ -129,7 +140,15 @@ export function registerWebhookRoutes(app: FastifyInstance, deps: WebhookRoutesD
         parsedBody.data.idempotencyKey ??
         createHash("sha256").update(`${tsHeader}.${rawBody}`).digest("hex");
 
-      const encodedPayload = coerceEncodedPayload(payload);
+      let encodedPayload;
+      try {
+        encodedPayload = coerceEncodedPayload(payload);
+      } catch (err) {
+        if (err instanceof PayloadTooLargeError) {
+          return reply.code(413).send({ error: err.message, code: err.code });
+        }
+        throw err;
+      }
 
       const { signalId, duplicated, targetRun } = await withLinkedSpan(
         getTracer("chronograph-control-plane"),
@@ -143,47 +162,43 @@ export function registerWebhookRoutes(app: FastifyInstance, deps: WebhookRoutesD
         },
         async () => {
           const traceCtx = injectTraceContext();
-          const sigRes = await deps.apiPool.query<{ signal_id: string; duplicated: boolean }>(
-            "SELECT signal_id::text, duplicated FROM chronograph.signal_run_v1($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb)",
-            [
-              tenant.tenantId,
-              namespace,
-              req.params.workflowId,
-              signalName,
-              idempotencyKey,
-              JSON.stringify(encodedPayload),
-              traceCtx ? JSON.stringify(traceCtx) : null,
-            ],
-          );
-          const row = sigRes.rows[0]!;
-          let runInfo: { id: string; queue_name: string } | undefined;
-          if (!row.duplicated) {
-            runInfo = await withTenantTx(deps.apiPool, tenant.tenantId, async (c) => {
-              const queueRes = await c.query<{ id: string; queue_name: string }>(
-                `SELECT id, queue_name FROM chronograph.workflow_runs
-                 WHERE tenant_id = $1 AND namespace = $2 AND workflow_id = $3
-                   AND status IN ('RUNNING', 'SUSPENDED') AND is_shadow = false
-                 LIMIT 1`,
-                [tenant.tenantId, namespace, req.params.workflowId],
-              );
-              return queueRes.rows[0];
-            });
+          const sigRes = await signalWorkflowRun(deps.apiPool, {
+            tenantId: tenant.tenantId,
+            namespace,
+            workflowId: req.params.workflowId,
+            signalName,
+            idempotencyKey,
+            payload: encodedPayload,
+            traceContext: traceCtx,
+          });
+          let runInfo: { id: string; queueName: string } | null = null;
+          if (!sigRes.duplicated) {
+            runInfo = await withTenantTx(deps.apiPool, tenant.tenantId, (c) =>
+              findActiveLiveRunByWorkflowId(c, {
+                tenantId: tenant.tenantId,
+                namespace,
+                workflowId: req.params.workflowId,
+              }),
+            );
           }
-          return { signalId: row.signal_id, duplicated: row.duplicated, targetRun: runInfo };
+          return { signalId: sigRes.signalId, duplicated: sigRes.duplicated, targetRun: runInfo };
         },
       );
 
       if (!duplicated && targetRun) {
-        deps.wakeupBus.publish([
-          {
-            tenantId: tenant.tenantId,
-            queueName: targetRun.queue_name,
-            queueMode: "live",
-            taskType: "WORKFLOW_TURN",
-            runId: targetRun.id,
-          },
-        ]);
-        deps.wakeupBus.publishRunEvent(targetRun.id, 0);
+        deps.wakeupBus.notifyRunCommitted({
+          tenantId: tenant.tenantId,
+          runId: targetRun.id,
+          wakeups: [
+            {
+              tenantId: tenant.tenantId,
+              queueName: targetRun.queueName,
+              queueMode: "live",
+              taskType: "WORKFLOW_TURN",
+              runId: targetRun.id,
+            },
+          ],
+        });
       }
 
       return reply.code(202).send({

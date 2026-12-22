@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import cookie from "@fastify/cookie";
+import rateLimit from "@fastify/rate-limit";
 import fastifyStatic from "@fastify/static";
 import Fastify, { type FastifyInstance } from "fastify";
 import type pg from "pg";
@@ -27,6 +28,7 @@ import { registerWebhookRoutes } from "./routes/webhooks.js";
 import { registerWorkerAuthRoutes } from "./routes/worker-auth.js";
 import { registerWorkerRpcRoutes } from "./routes/worker-rpc.js";
 import { createWorkerJwtIssuer, type WorkerJwtIssuer } from "./services/jwt-issuer.js";
+import { createFastifyRateLimitStore, SlidingWindowRateLimiter } from "./services/rate-limit.js";
 import { RedisCoordinator } from "./services/redis.js";
 import { createWakeupBus, type WakeupBus } from "./services/wakeup.js";
 import { WebAuthnService } from "./services/webauthn.js";
@@ -80,8 +82,10 @@ export async function buildControlPlaneServer(deps: ControlPlaneServerDeps): Pro
         ? { previousPublicKeyPem: deps.config.CHRONOGRAPH_JWT_PREVIOUS_PUBLIC_KEY }
         : {}),
       previousKid: deps.config.CHRONOGRAPH_JWT_PREVIOUS_KID,
+      allowEphemeralKey: deps.config.CHRONOGRAPH_AUTH_MODE === "dev",
     }));
 
+  const rateLimiter = new SlidingWindowRateLimiter(redis);
   const wakeupBus = deps.wakeupBus ?? createWakeupBus(redis);
   const verifyWorker = deps.verifyWorker ?? createWorkerAuthVerifier(deps.config, jwtIssuer);
   const resolvePrincipal =
@@ -100,34 +104,33 @@ export async function buildControlPlaneServer(deps: ControlPlaneServerDeps): Pro
 
   await app.register(cookie);
 
-  // Per-tenant / per-IP sliding-window API rate limiting on /v1/* routes (excluding worker RPC, webhooks, health, and SPA static assets)
-  app.addHook("onRequest", async (req, reply) => {
-    const url = req.url;
-    if (
-      !url.startsWith("/v1/") ||
-      url.startsWith("/v1/worker/") ||
-      url.startsWith("/v1/webhooks/")
-    ) {
-      return;
-    }
-    let tenantKey: string | null = null;
-    const sessionCookie = req.cookies?.[SESSION_COOKIE_NAME];
-    if (sessionCookie) {
-      const claims = await verifySessionToken(deps.config.CHRONOGRAPH_SESSION_SECRET, sessionCookie);
-      if (claims) tenantKey = claims.tenantId;
-    } else if (deps.config.CHRONOGRAPH_AUTH_MODE === "dev") {
-      const hdr = req.headers["x-chronograph-tenant-id"];
-      if (typeof hdr === "string" && hdr.length > 0) tenantKey = hdr;
-    }
-    const rateKey = tenantKey ? `api:tenant:${tenantKey}` : `api:ip:${req.ip}`;
-    const rl = await redis.checkRateLimit(
-      rateKey,
-      deps.config.RATE_LIMIT_API_PER_MIN,
-      60_000,
-    );
-    if (!rl.allowed) {
-      return reply.code(429).send({ error: "API rate limit exceeded" });
-    }
+  // Per-tenant / per-IP sliding-window API rate limiting via @fastify/rate-limit backed by
+  // Redis ZSETs with automatic bounded in-memory fallback when Redis is degraded.
+  await app.register(rateLimit, {
+    global: true,
+    max: deps.config.RATE_LIMIT_API_PER_MIN,
+    timeWindow: 60_000,
+    store: createFastifyRateLimitStore(rateLimiter, 60_000),
+    allowList: (req) => {
+      const url = req.url;
+      return !url.startsWith("/v1/") || url.startsWith("/v1/worker/") || url.startsWith("/v1/webhooks/");
+    },
+    keyGenerator: async (req) => {
+      let tenantKey: string | null = null;
+      const sessionCookie = req.cookies?.[SESSION_COOKIE_NAME];
+      if (sessionCookie) {
+        const claims = await verifySessionToken(deps.config.CHRONOGRAPH_SESSION_SECRET, sessionCookie);
+        if (claims) tenantKey = claims.tenantId;
+      } else if (deps.config.CHRONOGRAPH_AUTH_MODE === "dev") {
+        const hdr = req.headers["x-chronograph-tenant-id"];
+        if (typeof hdr === "string" && hdr.length > 0) tenantKey = hdr;
+      }
+      return tenantKey ? `api:tenant:${tenantKey}` : `api:ip:${req.ip}`;
+    },
+    errorResponseBuilder: (_req, ctx) => ({
+      statusCode: ctx.statusCode,
+      error: "API rate limit exceeded",
+    }),
   });
 
   registerHealthRoutes(app, { apiPool, metrics, jwtIssuer });
@@ -139,7 +142,6 @@ export async function buildControlPlaneServer(deps: ControlPlaneServerDeps): Pro
     apiPool,
     wakeupBus,
     metrics,
-    redis,
     rateLimitPerMin: deps.config.RATE_LIMIT_WEBHOOK_PER_MIN,
   });
   registerRunsRoutes(app, { apiPool, wakeupBus, resolvePrincipal });

@@ -35,6 +35,12 @@ export async function runMigrations(pool: pg.Pool, migrationsDir = getMigrations
       const sql = await readFile(path.join(migrationsDir, file), "utf8");
       await client.query("BEGIN");
       try {
+        // After 001 bootstraps roles and schema ownership, run all subsequent migrations
+        // under the least-privilege chronograph_migrator role so tables are owned by
+        // chronograph_migrator (not a superuser).
+        if (!file.startsWith("001_")) {
+          await client.query("SET LOCAL ROLE chronograph_migrator");
+        }
         await client.query(sql);
         await client.query(
           "INSERT INTO chronograph.schema_migrations (version) VALUES ($1) ON CONFLICT (version) DO NOTHING",

@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { Redis } from "ioredis";
 import type { ChronographMetrics } from "@chronograph/protocol/telemetry";
@@ -9,8 +8,6 @@ export interface RedisCoordinatorOptions {
   onError?: (err: unknown) => void;
 }
 
-const MAX_MEMORY_RATE_KEYS = 10_000;
-
 export class RedisCoordinator {
   private readonly pub: Redis | null;
   private readonly sub: Redis | null;
@@ -18,7 +15,6 @@ export class RedisCoordinator {
   private readonly localEmitter = new EventEmitter();
   private readonly channelRefCounts = new Map<string, number>();
   private readonly pendingSubscribes = new Map<string, Promise<void>>();
-  private readonly memorySlidingWindows = new Map<string, number[]>();
   private pubReady = false;
   private subReady = false;
   private closed = false;
@@ -183,68 +179,33 @@ export class RedisCoordinator {
   }
 
   /**
-   * Sliding-window rate limiter backed by Redis ZSETs with automatic bounded
-   * in-memory sliding-window fallback whenever Redis is unconfigured or degraded.
+   * Executes a single atomic Redis ZSET sliding-window increment when Redis is healthy.
+   * Returns `null` if Redis is unconfigured or unavailable so the caller can fall back locally.
    */
-  async checkRateLimit(
+  async incrementSlidingWindow(
     key: string,
-    limit: number,
+    member: string,
+    nowMs: number,
     windowMs: number,
-  ): Promise<{ allowed: boolean; remaining: number; resetMs: number }> {
-    const now = Date.now();
-    const cutoff = now - windowMs;
-
-    if (this.pub && this.pubReady) {
-      try {
-        const redisKey = `rl:sw:${key}`;
-        const member = `${now}:${randomUUID()}`;
-        const results = await this.pub
-          .multi()
-          .zremrangebyscore(redisKey, "-inf", cutoff)
-          .zadd(redisKey, now, member)
-          .zcard(redisKey)
-          .pexpire(redisKey, windowMs)
-          .exec();
-        const count = Number(results?.[2]?.[1] ?? 1);
-        return {
-          allowed: count <= limit,
-          remaining: Math.max(0, limit - count),
-          resetMs: windowMs,
-        };
-      } catch {
-        this.pubReady = false;
-        this.metrics.redisDegraded.set(1);
-        // Fall through to bounded in-memory sliding window
-      }
+  ): Promise<{ count: number; ttlMs: number } | null> {
+    if (!this.pub || !this.pubReady) return null;
+    try {
+      const cutoff = nowMs - windowMs;
+      const redisKey = `rl:sw:${key}`;
+      const results = await this.pub
+        .multi()
+        .zremrangebyscore(redisKey, "-inf", cutoff)
+        .zadd(redisKey, nowMs, member)
+        .zcard(redisKey)
+        .pexpire(redisKey, windowMs)
+        .exec();
+      const count = Number(results?.[2]?.[1] ?? 1);
+      return { count, ttlMs: windowMs };
+    } catch {
+      this.pubReady = false;
+      this.metrics.redisDegraded.set(1);
+      return null;
     }
-
-    if (this.memorySlidingWindows.size >= MAX_MEMORY_RATE_KEYS && !this.memorySlidingWindows.has(key)) {
-      for (const [k, timestamps] of this.memorySlidingWindows.entries()) {
-        const fresh = timestamps.filter((t) => t > cutoff);
-        if (fresh.length === 0) {
-          this.memorySlidingWindows.delete(k);
-        } else {
-          this.memorySlidingWindows.set(k, fresh);
-        }
-        if (this.memorySlidingWindows.size < MAX_MEMORY_RATE_KEYS) break;
-      }
-      if (this.memorySlidingWindows.size >= MAX_MEMORY_RATE_KEYS) {
-        const oldestKey = this.memorySlidingWindows.keys().next().value;
-        if (oldestKey !== undefined) this.memorySlidingWindows.delete(oldestKey);
-      }
-    }
-
-    const existing = this.memorySlidingWindows.get(key) ?? [];
-    const active = existing.filter((t) => t > cutoff);
-    active.push(now);
-    this.memorySlidingWindows.set(key, active);
-
-    const oldest = active[0] ?? now;
-    return {
-      allowed: active.length <= limit,
-      remaining: Math.max(0, limit - active.length),
-      resetMs: Math.max(0, oldest + windowMs - now),
-    };
   }
 
   async close(): Promise<void> {

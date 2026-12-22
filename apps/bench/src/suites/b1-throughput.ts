@@ -4,17 +4,17 @@ import {
   claimTaskBatch,
   completeActivityTask,
   completeWorkflowTurn,
+  startWorkflowRun,
   withTenantTx,
 } from "@chronograph/db";
 import { defaultPayloadCodec } from "@chronograph/protocol";
-import { defineActivity, defineWorkflow } from "@chronograph/sdk";
 import {
   ChronographWorker,
   createClientCredentialsAuthProvider,
   HttpWorkerTransport,
   type WorkerTransport,
 } from "@chronograph/worker";
-import { z } from "zod";
+import { benchHttpStepActivity, benchHttpWorkflow } from "./b1-throughput.workflow.js";
 
 export interface B1TierResult {
   path: "direct-postgres" | "control-plane-http";
@@ -56,7 +56,6 @@ async function runDirectPostgresTier(opts: {
 }): Promise<B1TierResult> {
   const queueName = `bench-b1-pg-${opts.workers}-${randomUUID().slice(0, 6)}`;
   const payload = defaultPayloadCodec.encode({ pad: ONE_KB_PAD, step: 0 });
-  const encodedStr = JSON.stringify(payload);
 
   const measureStartMs = Date.now() + opts.warmupSec * 1_000;
   const endMs = measureStartMs + opts.measureSec * 1_000;
@@ -72,11 +71,16 @@ async function runDirectPostgresTier(opts: {
   const startNewRun = async (workerIdx: number) => {
     const wfId = `b1-${workerIdx}-${randomUUID().slice(0, 8)}`;
     const tStart = performance.now();
-    const res = await opts.apiPool.query<{ run_id: string }>(
-      "SELECT run_id FROM chronograph.start_run_v1($1, 'default', 'bench-5step', $2, $3, $4, $5::jsonb, NULL)",
-      [opts.tenantId, wfId, queueName, `idem-${wfId}`, encodedStr],
-    );
-    const runId = res.rows[0]!.run_id;
+    const res = await startWorkflowRun(opts.apiPool, {
+      tenantId: opts.tenantId,
+      namespace: "default",
+      workflowName: "bench-5step",
+      workflowId: wfId,
+      queueName,
+      idempotencyKey: `idem-${wfId}`,
+      input: payload,
+    });
+    const runId = res.runId!;
     stepsScheduledByRun.set(runId, 0);
     inFlightRuns += 1;
     if (Date.now() >= measureStartMs) {
@@ -238,27 +242,8 @@ async function runControlPlaneHttpTier(opts: {
   measureSec: number;
 }): Promise<B1TierResult> {
   const queueName = "bench-http";
-  const benchStep = defineActivity({
-    name: "bench-step",
-    input: z.object({ pad: z.string(), step: z.number() }),
-    output: z.object({ pad: z.string(), step: z.number() }),
-    async run(_ctx, inp) {
-      return { pad: inp.pad, step: inp.step + 1 };
-    },
-  });
-
-  const benchWorkflow = defineWorkflow({
-    name: "bench-5step-http",
-    queue: queueName,
-    input: z.object({ pad: z.string() }),
-    async run(ctx, inp) {
-      let cur = { pad: inp.pad, step: 0 };
-      for (let i = 0; i < 5; i++) {
-        cur = await ctx.activity(benchStep, cur);
-      }
-      return cur;
-    },
-  });
+  const benchStep = benchHttpStepActivity;
+  const benchWorkflow = benchHttpWorkflow;
 
   const authProvider = createClientCredentialsAuthProvider({
     baseUrl: opts.controlPlaneUrl,
@@ -326,7 +311,7 @@ async function runControlPlaneHttpTier(opts: {
     workerInstances.push(w);
   }
 
-  const encodedInput = JSON.stringify(defaultPayloadCodec.encode({ pad: ONE_KB_PAD }));
+  const encodedInput = defaultPayloadCodec.encode({ pad: ONE_KB_PAD });
   const launchedIds: string[] = [];
 
   try {
@@ -335,11 +320,16 @@ async function runControlPlaneHttpTier(opts: {
       Array.from({ length: driverCount }, async (_, d) => {
         while (Date.now() < endMs) {
           const wfId = `b1h-${opts.workers}-${d}-${randomUUID().slice(0, 8)}`;
-          const res = await opts.apiPool.query<{ run_id: string }>(
-            "SELECT run_id FROM chronograph.start_run_v1($1, 'default', 'bench-5step-http', $2, $3, $4, $5::jsonb, NULL)",
-            [opts.tenantId, wfId, queueName, `idem-${wfId}`, encodedInput],
-          );
-          const runId = res.rows[0]!.run_id;
+          const res = await startWorkflowRun(opts.apiPool, {
+            tenantId: opts.tenantId,
+            namespace: "default",
+            workflowName: "bench-5step-http",
+            workflowId: wfId,
+            queueName,
+            idempotencyKey: `idem-${wfId}`,
+            input: encodedInput,
+          });
+          const runId = res.runId!;
           if (Date.now() >= measureStartMs) {
             launchedIds.push(runId);
           }

@@ -50,7 +50,7 @@ export const WorkflowCommandSchema = z.discriminatedUnion("type", [
     queueName: z.string().min(1).optional(),
     input: EncodedPayloadSchema,
     maxAttempts: z.number().int().positive(),
-    timeoutMs: z.number().int().positive(),
+    timeoutMs: z.number().int().positive().optional(),
   }),
   z.object({
     type: z.literal("START_TIMER"),

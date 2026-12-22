@@ -166,4 +166,58 @@ describe("Control Plane Worker RPC + ChronographWorker end-to-end (Phase 1)", ()
       await worker.stop();
     }
   });
+
+  it("enforces 256 KiB payload limits on /complete and /fail, and reports /readyz 503 in oidc mode without JWT signing key", async () => {
+    const oversizedStr = "x".repeat(270_000);
+    const headers = {
+      "content-type": "application/json",
+      authorization: "Bearer test-secret",
+      "x-chronograph-tenant-id": tenantId,
+      "x-chronograph-namespace": "default",
+      "x-chronograph-queues": "payments",
+      "x-chronograph-queue-mode": "live",
+    };
+
+    const compRes = await fetch(`${baseUrl}/v1/worker/tasks/1/complete`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        taskType: "ACTIVITY",
+        fenceToken: "1",
+        workerBuildId: "v1",
+        output: { v: 1, encoding: "superjson", data: oversizedStr },
+      }),
+    });
+    expect(compRes.status).toBe(413);
+
+    const failRes = await fetch(`${baseUrl}/v1/worker/tasks/1/fail`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        fenceToken: "1",
+        workerBuildId: "v1",
+        retryable: false,
+        error: { name: "Error", message: oversizedStr, code: "ACTIVITY_ERROR", retryable: false },
+      }),
+    });
+    expect(failRes.status).toBe(413);
+
+    // OIDC mode without CHRONOGRAPH_JWT_ACTIVE_KEY must mark /readyz as 503 (never mint per-replica ephemeral keys)
+    const { app: oidcApp } = await buildControlPlaneServer({
+      config: loadConfig({
+        PORT: "0",
+        HOST: "127.0.0.1",
+        DATABASE_URL_API: container.getConnectionUri(),
+        CHRONOGRAPH_AUTH_MODE: "oidc",
+        LOG_LEVEL: "silent",
+      }),
+      apiPool,
+    });
+    try {
+      const readyRes = await oidcApp.inject({ method: "GET", url: "/readyz" });
+      expect(readyRes.statusCode).toBe(503);
+    } finally {
+      await oidcApp.close();
+    }
+  });
 });

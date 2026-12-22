@@ -19,17 +19,12 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@chronograph/core": "workspace:*",
     "@chronograph/protocol": "workspace:*",
     "@standard-schema/spec": "^1.0.0",
     "zod": "^4.0.0"
   },
   "devDependencies": {
-    "@chronograph/db": "workspace:*",
-    "@testcontainers/postgresql": "^10.22.0",
     "@types/node": "^22.13.10",
-    "@types/pg": "^8.11.11",
-    "pg": "^8.14.1",
     "typescript": "^5.8.2",
     "vitest": "^3.0.8"
   }

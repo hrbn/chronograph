@@ -163,3 +163,44 @@ export class PayloadTooLargeError extends ChronographError {
     this.maxBytes = maxBytes;
   }
 }
+
+export class ForkValidationError extends ChronographError {
+  constructor(message: string, details?: Record<string, unknown>) {
+    super(message, {
+      code: "FORK_VALIDATION_ERROR",
+      retryable: false,
+      ...(details !== undefined ? { details } : {}),
+    });
+  }
+}
+
+export function toSerializedErrorEnvelope(
+  err: unknown,
+  defaultCode = "WORKFLOW_ERROR",
+  defaultRetryable = false,
+): { envelope: SerializedErrorEnvelope; retryable: boolean } {
+  if (err instanceof ChronographError) {
+    return { envelope: err.toEnvelope(), retryable: err.retryable };
+  }
+  if (err instanceof Error) {
+    return {
+      envelope: {
+        name: err.name,
+        message: err.message,
+        code: defaultCode,
+        retryable: defaultRetryable,
+        ...(err.stack !== undefined ? { stack: err.stack } : {}),
+      },
+      retryable: defaultRetryable,
+    };
+  }
+  return {
+    envelope: {
+      name: "Error",
+      message: String(err),
+      code: defaultCode,
+      retryable: defaultRetryable,
+    },
+    retryable: defaultRetryable,
+  };
+}

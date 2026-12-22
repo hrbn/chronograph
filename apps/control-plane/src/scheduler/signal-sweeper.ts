@@ -1,7 +1,7 @@
 import type pg from "pg";
 import { sweepUnconsumedSignalsBatch, type WakeupHint } from "@chronograph/db";
 import type { ChronographMetrics } from "@chronograph/protocol/telemetry";
-import { sleepAbortable } from "./sleep.js";
+import { PeriodicSweeper } from "./periodic-sweeper.js";
 
 export interface SignalSweeperOptions {
   pool: pg.Pool;
@@ -12,25 +12,20 @@ export interface SignalSweeperOptions {
   onError?: (err: unknown) => void;
 }
 
-export class SignalSweeper {
+export class SignalSweeper extends PeriodicSweeper {
   private readonly pool: pg.Pool;
   private readonly metrics: ChronographMetrics;
   private readonly batchSize: number;
   private readonly intervalMs: number;
   private readonly onWakeups: (wakeups: WakeupHint[]) => void | Promise<void>;
-  private readonly onError: (err: unknown) => void;
-
-  private running = false;
-  private abortController: AbortController | null = null;
-  private loopPromise: Promise<void> | null = null;
 
   constructor(opts: SignalSweeperOptions) {
+    super(opts.onError);
     this.pool = opts.pool;
     this.metrics = opts.metrics;
     this.batchSize = opts.batchSize ?? 100;
     this.intervalMs = opts.intervalMs ?? 250;
     this.onWakeups = opts.onWakeups ?? (() => {});
-    this.onError = opts.onError ?? (() => {});
   }
 
   async runOnce(): Promise<{ coalescedCount: number }> {
@@ -42,32 +37,12 @@ export class SignalSweeper {
     return { coalescedCount: res.coalescedCount };
   }
 
-  start(): void {
-    if (this.running) return;
-    this.running = true;
-    this.abortController = new AbortController();
-    this.loopPromise = this.loop(this.abortController.signal);
+  protected async tick(): Promise<number> {
+    await this.runOnce();
+    return this.intervalMs;
   }
 
-  async stop(): Promise<void> {
-    if (!this.running) return;
-    this.running = false;
-    this.abortController?.abort();
-    await this.loopPromise;
-    this.loopPromise = null;
-    this.abortController = null;
-  }
-
-  private async loop(signal: AbortSignal): Promise<void> {
-    while (!signal.aborted) {
-      try {
-        await this.runOnce();
-      } catch (err) {
-        if (!signal.aborted) {
-          this.onError(err);
-        }
-      }
-      await sleepAbortable(this.intervalMs, signal);
-    }
+  protected override onTickError(): number {
+    return this.intervalMs;
   }
 }

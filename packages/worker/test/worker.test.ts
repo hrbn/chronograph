@@ -6,7 +6,7 @@ import {
   type CompleteActivityRequest,
   type FailTaskRequest,
 } from "@chronograph/protocol";
-import { defineActivity } from "@chronograph/sdk";
+import { defineActivity, defineWorkflow } from "@chronograph/sdk";
 import { ChronographWorker, executeActivityTask, type WorkerTransport } from "../src/index.js";
 
 function makeMockTransport(overrides: Partial<WorkerTransport> = {}): WorkerTransport {
@@ -284,5 +284,80 @@ describe("@chronograph/worker", () => {
       output: { data: unknown };
     };
     expect(call.output.data).toEqual({ charged: "first-invocation" });
+  });
+
+  it("does not abort unconfigured long-running activities while heartbeating, and rejects mismatched queueMode on WORKFLOW_TURN", async () => {
+    const heartbeatingAct = defineActivity({
+      name: "long-heartbeat",
+      input: z.object({}),
+      async run(ctx) {
+        await ctx.heartbeat({ pct: 50 });
+        await new Promise((r) => setTimeout(r, 40));
+        await ctx.heartbeat({ pct: 100 });
+        return { done: true };
+      },
+    });
+
+    const actTransport = makeMockTransport();
+    await executeActivityTask({
+      task: makeActivityTask({
+        activityName: "long-heartbeat",
+        payload: defaultPayloadCodec.encode({}),
+        // No timeoutMs configured — must NOT impose a spurious default deadline
+      }),
+      activity: heartbeatingAct,
+      workerQueueMode: "live",
+      workerBuildId: "v1",
+      leaseDurationMs: 10_000,
+      transport: actTransport,
+    });
+    expect(actTransport.completeTask).toHaveBeenCalledTimes(1);
+    expect(actTransport.failTask).not.toHaveBeenCalled();
+
+    // Verify WORKFLOW_TURN enforces queueMode === worker.queueMode defensively
+    const wf = defineWorkflow({
+      name: "wf-mode-check",
+      queue: "payments",
+      input: z.object({}),
+      async run() {
+        return { ran: true };
+      },
+    });
+    let claimedOnce = false;
+    const turnTransport = makeMockTransport({
+      claimTasks: vi.fn(async (req) => {
+        if (claimedOnce || req.taskType !== "WORKFLOW_TURN") {
+          await new Promise((r) => setTimeout(r, 40));
+          return { tasks: [] };
+        }
+        claimedOnce = true;
+        return {
+          tasks: [
+            makeActivityTask({
+              id: "99",
+              taskType: "WORKFLOW_TURN",
+              queueMode: "shadow",
+              isShadow: true,
+              workflowName: "wf-mode-check",
+            }),
+          ],
+        };
+      }),
+    });
+
+    const worker = new ChronographWorker({
+      transport: turnTransport,
+      queueName: "payments",
+      queueMode: "live",
+      workflows: [wf],
+      pollWaitMs: 50,
+      drainTimeoutMs: 1_000,
+    });
+    worker.start();
+    await new Promise((r) => setTimeout(r, 120));
+    await worker.stop();
+
+    expect(turnTransport.releaseTask).toHaveBeenCalledWith("99", { fenceToken: "1" });
+    expect(turnTransport.completeTask).not.toHaveBeenCalled();
   });
 });

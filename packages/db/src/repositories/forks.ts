@@ -1,25 +1,20 @@
 import type pg from "pg";
-import type {
-  EncodedPayload,
-  MockOverridesMap,
-  OverrideMeta,
-  TraceContext,
-  WorkflowEvent,
-  WorkflowEventType,
+import {
+  CLEAN_FORK_BOUNDARY_EVENTS,
+  findOpenCommandsAtPrefix,
+  ForkValidationError,
+  MAX_OPEN_SEQ,
+  type EncodedPayload,
+  type MockOverridesMap,
+  type OverrideMeta,
+  type TraceContext,
+  type WorkflowEvent,
 } from "@chronograph/protocol";
 import { appendWorkflowEvent, listRunEvents } from "./events.js";
-import type { WakeupHint } from "./tasks.js";
+import { enqueueCoalescedWorkflowTurn, type WakeupHint } from "./tasks.js";
 
 export const MAX_FORK_DEPTH = 16;
-
-const CLEAN_FORK_BOUNDARY_EVENTS = new Set<WorkflowEventType>([
-  "WORKFLOW_STARTED",
-  "WORKFLOW_TURN_COMPLETED",
-  "ACTIVITY_COMPLETED",
-  "TIMER_FIRED",
-  "SIGNAL_RECEIVED",
-  "APPROVAL_RESOLVED",
-]);
+export { findOpenCommandsAtPrefix };
 
 export interface CreateForkParams {
   parentRunId: string;
@@ -31,33 +26,6 @@ export interface CreateForkParams {
   activityMocks?: MockOverridesMap;
   reason?: string;
   traceContext?: TraceContext | null;
-}
-
-export function findOpenCommandsAtPrefix(events: WorkflowEvent[]): string[] {
-  const open = new Set<string>();
-  for (const event of events) {
-    if (!event.commandId) continue;
-    switch (event.eventType) {
-      case "ACTIVITY_SCHEDULED":
-      case "TIMER_STARTED":
-      case "APPROVAL_REQUESTED":
-        open.add(event.commandId);
-        break;
-      case "ACTIVITY_COMPLETED":
-      case "ACTIVITY_FAILED":
-      case "ACTIVITY_CANCEL_REQUESTED":
-      case "TIMER_FIRED":
-      case "TIMER_CANCELED":
-      case "SIGNAL_TIMED_OUT":
-      case "APPROVAL_RESOLVED":
-      case "APPROVAL_EXPIRED":
-        open.delete(event.commandId);
-        break;
-      default:
-        break;
-    }
-  }
-  return [...open];
 }
 
 interface ForkSegmentSpec {
@@ -112,10 +80,32 @@ export async function createShadowFork(
   );
   const parent = parentRes.rows[0];
   if (!parent) {
-    throw new Error(`Parent run ${params.parentRunId} not found`);
+    throw new ForkValidationError(`Parent run ${params.parentRunId} not found`);
   }
   if (params.forkedFromSeq < 1 || params.forkedFromSeq > parent.last_seq) {
-    throw new Error(`forkedFromSeq=${params.forkedFromSeq} out of bounds (1..${parent.last_seq})`);
+    throw new ForkValidationError(
+      `forkedFromSeq=${params.forkedFromSeq} out of bounds (1..${parent.last_seq})`,
+    );
+  }
+
+  // Enforce true ancestor fork depth <= MAX_FORK_DEPTH (root = depth 0; child depth = parentDepth + 1)
+  const depthRes = await client.query<{ depth: number }>(
+    `WITH RECURSIVE lineage AS (
+       SELECT id, parent_run_id, 0 AS depth
+       FROM chronograph.workflow_runs
+       WHERE id = $1
+       UNION ALL
+       SELECT r.id, r.parent_run_id, l.depth + 1
+       FROM chronograph.workflow_runs r
+       JOIN lineage l ON r.id = l.parent_run_id
+       WHERE l.depth <= $2
+     )
+     SELECT COALESCE(MAX(depth), 0)::int AS depth FROM lineage`,
+    [parent.id, MAX_FORK_DEPTH],
+  );
+  const parentDepth = depthRes.rows[0]?.depth ?? 0;
+  if (parentDepth + 1 > MAX_FORK_DEPTH) {
+    throw new ForkValidationError(`Maximum fork depth (${MAX_FORK_DEPTH}) exceeded`);
   }
 
   const segRes = await client.query<{
@@ -134,11 +124,7 @@ export async function createShadowFork(
   const parentSegments =
     segRes.rows.length > 0
       ? segRes.rows
-      : [{ ordinal: 0, source_run_id: parent.id, from_seq: 1, to_seq: 2147483647 }];
-
-  if (parentSegments.length >= MAX_FORK_DEPTH) {
-    throw new Error(`Maximum fork depth (${MAX_FORK_DEPTH}) exceeded`);
-  }
+      : [{ ordinal: 0, source_run_id: parent.id, from_seq: 1, to_seq: MAX_OPEN_SEQ }];
 
   // Inspect stitched events up to forkedFromSeq to verify clean boundary and zero open commands
   const prefixEvents = (await listRunEvents(client, parent.id, 0)).filter(
@@ -146,16 +132,16 @@ export async function createShadowFork(
   );
   const cutEvent = prefixEvents.find((e) => e.seq === params.forkedFromSeq);
   if (!cutEvent) {
-    throw new Error(`Event seq=${params.forkedFromSeq} not found in run ${parent.id}`);
+    throw new ForkValidationError(`Event seq=${params.forkedFromSeq} not found in run ${parent.id}`);
   }
   if (!CLEAN_FORK_BOUNDARY_EVENTS.has(cutEvent.eventType)) {
-    throw new Error(
+    throw new ForkValidationError(
       `Clean turn/step boundary required for fork at seq=${params.forkedFromSeq} (got ${cutEvent.eventType})`,
     );
   }
   const openCommands = findOpenCommandsAtPrefix(prefixEvents);
   if (openCommands.length > 0) {
-    throw new Error(
+    throw new ForkValidationError(
       `Cannot fork at seq=${params.forkedFromSeq} while ${openCommands.length} command(s) remain open (${openCommands.slice(0, 3).join(", ")})`,
     );
   }
@@ -166,13 +152,13 @@ export async function createShadowFork(
   let overrideEvent: WorkflowEvent | undefined;
   if (params.stepOverride && targetOverrideSeq !== undefined) {
     if (targetOverrideSeq < 1 || targetOverrideSeq > params.forkedFromSeq) {
-      throw new Error(
+      throw new ForkValidationError(
         `overrideSeq=${targetOverrideSeq} must be between 1 and forkedFromSeq=${params.forkedFromSeq}`,
       );
     }
     overrideEvent = prefixEvents.find((e) => e.seq === targetOverrideSeq);
     if (!overrideEvent || overrideEvent.eventType !== "ACTIVITY_COMPLETED") {
-      throw new Error(
+      throw new ForkValidationError(
         `stepOverride requires an ACTIVITY_COMPLETED event at seq=${targetOverrideSeq} (got ${overrideEvent?.eventType ?? "missing"})`,
       );
     }
@@ -220,7 +206,7 @@ export async function createShadowFork(
       childSegments.push({
         sourceRunId: childId,
         fromSeq: targetOverrideSeq,
-        toSeq: 2147483647,
+        toSeq: MAX_OPEN_SEQ,
       });
     } else {
       childSegments.push({
@@ -234,7 +220,7 @@ export async function createShadowFork(
       childSegments.push({
         sourceRunId: childId,
         fromSeq: params.forkedFromSeq + 1,
-        toSeq: 2147483647,
+        toSeq: MAX_OPEN_SEQ,
       });
     }
   } else {
@@ -242,12 +228,8 @@ export async function createShadowFork(
     childSegments.push({
       sourceRunId: childId,
       fromSeq: params.forkedFromSeq + 1,
-      toSeq: 2147483647,
+      toSeq: MAX_OPEN_SEQ,
     });
-  }
-
-  if (childSegments.length > MAX_FORK_DEPTH) {
-    throw new Error(`Maximum fork depth (${MAX_FORK_DEPTH}) exceeded`);
   }
 
   for (let ordinal = 0; ordinal < childSegments.length; ordinal++) {
@@ -259,6 +241,17 @@ export async function createShadowFork(
     );
   }
 
+  // 5. Enqueue initial shadow WORKFLOW_TURN BEFORE appending #6 workflow_events
+  await enqueueCoalescedWorkflowTurn(client, {
+    id: childId,
+    tenantId: parent.tenant_id,
+    namespace: parent.namespace,
+    queueName: parent.queue_name,
+    isShadow: true,
+    traceContext: params.traceContext ?? null,
+  });
+
+  // 6. Append override and synthetic signal events
   if (params.stepOverride && overrideEvent && overrideEvent.eventType === "ACTIVITY_COMPLETED") {
     const overrideMeta: OverrideMeta = {
       overriddenByUserId: params.actorId,
@@ -298,20 +291,6 @@ export async function createShadowFork(
       traceContext: params.traceContext ?? null,
     });
   }
-
-  await client.query(
-    `INSERT INTO chronograph.task_queue (
-       tenant_id, namespace, queue_name, queue_mode, task_type,
-       run_id, payload_json, status, trace_context
-     ) VALUES ($1, $2, $3, 'shadow', 'WORKFLOW_TURN', $4, '{}'::jsonb, 'PENDING', $5::jsonb)`,
-    [
-      parent.tenant_id,
-      parent.namespace,
-      parent.queue_name,
-      childId,
-      params.traceContext ? JSON.stringify(params.traceContext) : null,
-    ],
-  );
 
   return {
     runId: childId,

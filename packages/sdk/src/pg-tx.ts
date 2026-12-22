@@ -1,5 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { defaultPayloadCodec, type PayloadCodec, type TraceContext } from "@chronograph/protocol";
+import {
+  defaultPayloadCodec,
+  type PayloadCodec,
+  type StartRunOutcome,
+  type TraceContext,
+} from "@chronograph/protocol";
 import { validateStandardSchema, type WorkflowDefinition } from "./define.js";
 
 /**
@@ -63,13 +68,13 @@ export async function startWorkflowInTx<TInput, TOutput>(
   workflow: WorkflowDefinition<TInput, TOutput>,
   input: TInput,
   opts: StartTxOptions,
-): Promise<{ runId: string | null; outcome: "CREATED" | "IDEMPOTENT_REPLAY" | "ACTIVE_CONFLICT" }> {
+): Promise<{ runId: string | null; outcome: StartRunOutcome }> {
   const codec = opts.codec ?? defaultPayloadCodec;
   const validated = await validateStandardSchema(workflow.input, input, `workflow:${workflow.name}`);
   const encoded = codec.encode(validated);
   const workflowId = opts.workflowId ?? randomUUID();
 
-  const res = await opts.tx.query<{ run_id: string | null; outcome: "CREATED" | "IDEMPOTENT_REPLAY" | "ACTIVE_CONFLICT" }>(
+  const res = await opts.tx.query<{ run_id: string | null; outcome: StartRunOutcome }>(
     `SELECT run_id, outcome
      FROM chronograph.start_run_v1($1::uuid, $2::text, $3::text, $4::text, $5::text, $6::text, $7::jsonb, $8::jsonb)`,
     [

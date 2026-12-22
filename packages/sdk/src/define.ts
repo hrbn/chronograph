@@ -1,6 +1,5 @@
 import type { StandardSchemaV1 } from "@standard-schema/spec";
-import type { ActivityDescriptor, WorkflowContext } from "@chronograph/core";
-import { NonRetryableError } from "@chronograph/protocol";
+import { NonRetryableError, type ActivityDescriptor, type WorkflowContext } from "@chronograph/protocol";
 
 export interface ActivityContext {
   readonly idempotencyKey: string;

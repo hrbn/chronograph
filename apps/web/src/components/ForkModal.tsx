@@ -1,5 +1,10 @@
 import { useMemo, useState } from "react";
-import type { WorkflowEvent } from "@chronograph/protocol";
+import {
+  CLEAN_FORK_BOUNDARY_EVENTS,
+  CLOSING_COMMAND_EVENTS,
+  OPENING_COMMAND_EVENTS,
+  type WorkflowEvent,
+} from "@chronograph/protocol";
 import { api } from "../api/client";
 import { decodeEncodedValue, safeJsonStringify } from "../lib/decodePayload";
 
@@ -16,40 +21,18 @@ interface SyntheticSignalDraft {
   payloadJson: string;
 }
 
-const CLEAN_BOUNDARY_TYPES = new Set([
-  "WORKFLOW_STARTED",
-  "WORKFLOW_TURN_COMPLETED",
-  "ACTIVITY_COMPLETED",
-  "TIMER_FIRED",
-  "SIGNAL_RECEIVED",
-  "APPROVAL_RESOLVED",
-]);
-
 function computeCleanForkSeq(events: WorkflowEvent[], selectedSeq: number): number {
   const sorted = [...events].sort((a, b) => a.seq - b.seq);
   const open = new Set<string>();
   for (const ev of sorted) {
     if (ev.commandId) {
-      if (
-        ev.eventType === "ACTIVITY_SCHEDULED" ||
-        ev.eventType === "TIMER_STARTED" ||
-        ev.eventType === "APPROVAL_REQUESTED"
-      ) {
+      if (OPENING_COMMAND_EVENTS.has(ev.eventType)) {
         open.add(ev.commandId);
-      } else if (
-        ev.eventType === "ACTIVITY_COMPLETED" ||
-        ev.eventType === "ACTIVITY_FAILED" ||
-        ev.eventType === "ACTIVITY_CANCEL_REQUESTED" ||
-        ev.eventType === "TIMER_FIRED" ||
-        ev.eventType === "TIMER_CANCELED" ||
-        ev.eventType === "SIGNAL_TIMED_OUT" ||
-        ev.eventType === "APPROVAL_RESOLVED" ||
-        ev.eventType === "APPROVAL_EXPIRED"
-      ) {
+      } else if (CLOSING_COMMAND_EVENTS.has(ev.eventType)) {
         open.delete(ev.commandId);
       }
     }
-    if (ev.seq >= selectedSeq && CLEAN_BOUNDARY_TYPES.has(ev.eventType) && open.size === 0) {
+    if (ev.seq >= selectedSeq && CLEAN_FORK_BOUNDARY_EVENTS.has(ev.eventType) && open.size === 0) {
       return ev.seq;
     }
   }

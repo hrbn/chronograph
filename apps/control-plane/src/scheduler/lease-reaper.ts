@@ -5,7 +5,7 @@ import {
   withLinkedSpan,
   type ChronographMetrics,
 } from "@chronograph/protocol/telemetry";
-import { sleepAbortable } from "./sleep.js";
+import { PeriodicSweeper } from "./periodic-sweeper.js";
 
 export interface LeaseReaperOptions {
   pool: pg.Pool;
@@ -16,25 +16,20 @@ export interface LeaseReaperOptions {
   onError?: (err: unknown) => void;
 }
 
-export class LeaseReaper {
+export class LeaseReaper extends PeriodicSweeper {
   private readonly pool: pg.Pool;
   private readonly metrics: ChronographMetrics;
   private readonly batchSize: number;
   private readonly intervalMs: number;
   private readonly onWakeups: (wakeups: WakeupHint[]) => void | Promise<void>;
-  private readonly onError: (err: unknown) => void;
-
-  private running = false;
-  private abortController: AbortController | null = null;
-  private loopPromise: Promise<void> | null = null;
 
   constructor(opts: LeaseReaperOptions) {
+    super(opts.onError);
     this.pool = opts.pool;
     this.metrics = opts.metrics;
     this.batchSize = opts.batchSize ?? 100;
     this.intervalMs = opts.intervalMs ?? 1_000;
     this.onWakeups = opts.onWakeups ?? (() => {});
-    this.onError = opts.onError ?? (() => {});
   }
 
   async runOnce(): Promise<{ reclaimedCount: number; deadLetteredCount: number }> {
@@ -92,35 +87,15 @@ export class LeaseReaper {
     };
   }
 
-  start(): void {
-    if (this.running) return;
-    this.running = true;
-    this.abortController = new AbortController();
-    this.loopPromise = this.loop(this.abortController.signal);
-  }
-
-  async stop(): Promise<void> {
-    if (!this.running) return;
-    this.running = false;
-    this.abortController?.abort();
-    await this.loopPromise;
-    this.loopPromise = null;
-    this.abortController = null;
-  }
-
-  private async loop(signal: AbortSignal): Promise<void> {
-    while (!signal.aborted) {
-      try {
-        const res = await this.runOnce();
-        if (res.reclaimedCount + res.deadLetteredCount >= this.batchSize) {
-          continue;
-        }
-      } catch (err) {
-        if (!signal.aborted) {
-          this.onError(err);
-        }
-      }
-      await sleepAbortable(this.intervalMs, signal);
+  protected async tick(): Promise<number> {
+    const res = await this.runOnce();
+    if (res.reclaimedCount + res.deadLetteredCount >= this.batchSize) {
+      return 0;
     }
+    return this.intervalMs;
+  }
+
+  protected override onTickError(): number {
+    return this.intervalMs;
   }
 }
