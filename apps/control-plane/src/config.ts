@@ -30,6 +30,16 @@ const EnvSchema = z.object({
   WEBAUTHN_ORIGIN: z.string().url().default("http://localhost:8080"),
   RATE_LIMIT_API_PER_MIN: z.coerce.number().int().positive().default(120),
   RATE_LIMIT_WEBHOOK_PER_MIN: z.coerce.number().int().positive().default(60),
+  ENABLE_DEMO_CHAOS: z
+    .union([z.boolean(), z.string()])
+    .default("false")
+    .transform((v) => v === true || v === "true"),
+  AWS_REGION: z.string().default("us-east-1"),
+  AWS_ENDPOINT_URL: z.string().url().optional(),
+  ECS_CLUSTER_NAME: z.string().default("chronograph-cluster"),
+  ECS_WORKER_SERVICE_NAME: z.string().default("worker-live"),
+  WEB_DIST_DIR: z.string().min(1).optional(),
+  JAEGER_UI_URL: z.string().url().default("http://localhost:16686"),
   LOG_LEVEL: z.enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"]).default("info"),
 });
 

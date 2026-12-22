@@ -1,4 +1,8 @@
+import { existsSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import cookie from "@fastify/cookie";
+import fastifyStatic from "@fastify/static";
 import Fastify, { type FastifyInstance } from "fastify";
 import type pg from "pg";
 import { createPgPool } from "@chronograph/db";
@@ -10,6 +14,8 @@ import {
 } from "./plugins/csrf-rbac.js";
 import { createWorkerAuthVerifier, type WorkerAuthVerifier } from "./plugins/worker-auth.js";
 import { registerApprovalRoutes } from "./routes/approvals.js";
+import { registerDemoChaosRoutes, type EcsChaosClient } from "./routes/demo-chaos.js";
+import { registerForkRoutes } from "./routes/forks.js";
 import { registerHealthRoutes } from "./routes/health.js";
 import { registerJwksRoutes } from "./routes/jwks.js";
 import { registerOidcRoutes } from "./routes/oidc.js";
@@ -30,6 +36,7 @@ export interface ControlPlaneServerDeps {
   jwtIssuer?: WorkerJwtIssuer;
   verifyWorker?: WorkerAuthVerifier;
   resolvePrincipal?: PrincipalResolver;
+  ecsClient?: EcsChaosClient;
   wakeupBus?: WakeupBus;
   metrics?: ChronographMetrics;
   sseHeartbeatIntervalMs?: number;
@@ -138,6 +145,45 @@ export async function buildControlPlaneServer(deps: ControlPlaneServerDeps): Pro
       : {}),
   });
   registerApprovalRoutes(app, { apiPool, wakeupBus, metrics, resolvePrincipal, webauthn });
+  registerForkRoutes(app, { apiPool, wakeupBus, resolvePrincipal });
+  registerDemoChaosRoutes(app, {
+    config: deps.config,
+    resolvePrincipal,
+    ...(deps.ecsClient !== undefined ? { ecsClient: deps.ecsClient } : {}),
+  });
+
+  app.get("/v1/ui-config", async () => ({
+    authMode: deps.config.CHRONOGRAPH_AUTH_MODE,
+    demoChaosEnabled: deps.config.ENABLE_DEMO_CHAOS,
+    jaegerUiUrl: deps.config.JAEGER_UI_URL,
+  }));
+
+  // Serve built Vite SPA via @fastify/static on the same origin (http://localhost:8080)
+  const __dirname = path.dirname(fileURLToPath(import.meta.url));
+  const candidateWebDirs = [
+    deps.config.WEB_DIST_DIR,
+    path.resolve(__dirname, "../web-dist"),
+    path.resolve(__dirname, "../../web/dist"),
+  ].filter((d): d is string => Boolean(d));
+  const webDistDir = candidateWebDirs.find((d) => existsSync(path.join(d, "index.html")));
+
+  if (webDistDir) {
+    await app.register(fastifyStatic, {
+      root: webDistDir,
+      prefix: "/",
+      wildcard: false,
+    });
+    app.setNotFoundHandler((req, reply) => {
+      if (
+        req.method === "GET" &&
+        !req.url.startsWith("/v1/") &&
+        !req.url.startsWith("/.well-known/")
+      ) {
+        return reply.sendFile("index.html");
+      }
+      return reply.code(404).send({ error: "Not found" });
+    });
+  }
 
   app.addHook("onClose", async () => {
     if (ownsRedis) await redis.close();
