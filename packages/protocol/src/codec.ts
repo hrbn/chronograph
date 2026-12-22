@@ -197,17 +197,42 @@ export function createPayloadCodec(maxUtf8Bytes = MAX_PAYLOAD_UTF8_BYTES): Paylo
 export const defaultPayloadCodec = createPayloadCodec();
 
 export function isEncodedPayload(value: unknown): value is EncodedPayload {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    (value as Record<string, unknown>).v === 1 &&
-    (value as Record<string, unknown>).encoding === "superjson" &&
-    "data" in value
-  );
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const rec = value as Record<string, unknown>;
+  if (rec.v !== 1 || rec.encoding !== "superjson" || !("data" in rec)) {
+    return false;
+  }
+  if (
+    rec.meta !== undefined &&
+    (typeof rec.meta !== "object" || rec.meta === null || Array.isArray(rec.meta))
+  ) {
+    return false;
+  }
+  return true;
 }
 
-export function coerceEncodedPayload(value: unknown): EncodedPayload {
-  return isEncodedPayload(value) ? value : defaultPayloadCodec.encode(value);
+export function coerceEncodedPayload(
+  value: unknown,
+  maxUtf8Bytes = MAX_PAYLOAD_UTF8_BYTES,
+): EncodedPayload {
+  if (isEncodedPayload(value)) {
+    const normalized: EncodedPayload = {
+      v: 1,
+      encoding: "superjson",
+      data: value.data,
+      ...(value.meta !== undefined ? { meta: value.meta } : {}),
+    };
+    const utf8Bytes = textEncoder.encode(JSON.stringify(normalized)).byteLength;
+    if (utf8Bytes > maxUtf8Bytes) {
+      throw new PayloadTooLargeError(utf8Bytes, maxUtf8Bytes);
+    }
+    return normalized;
+  }
+  return maxUtf8Bytes === MAX_PAYLOAD_UTF8_BYTES
+    ? defaultPayloadCodec.encode(value)
+    : createPayloadCodec(maxUtf8Bytes).encode(value);
 }
 
 // Browser-safe FIPS 180-4 SHA-256 (synchronous, zero Node.js builtins)

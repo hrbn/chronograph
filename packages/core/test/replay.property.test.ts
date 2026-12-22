@@ -1202,4 +1202,280 @@ describe("@chronograph/core deterministic replay (fast-check)", () => {
       { numRuns: 20 },
     );
   });
+
+  it("prunes losing ctx.race signal waiters, late terminal events, same-turn buffered commands, and nested unconsumed intents", async () => {
+    const addAct = { name: "add" } as const;
+    const doubleAct = { name: "double" } as const;
+
+    // 1. Losing branch waited for signal "go"; after timer wins, a subsequent waitForSignal("go") MUST receive it
+    let deadBranchWoke = false;
+    const postRaceSignalWf = async (ctx: WorkflowContext) => {
+      const first = await ctx.race({
+        timer: async (c) => {
+          await c.sleep("fast", "5s");
+          return "timed-out";
+        },
+        sig: async (c) => {
+          const v = await c.waitForSignal<string>("go");
+          deadBranchWoke = true;
+          return v;
+        },
+      });
+      const second = await ctx.waitForSignal<string>("go");
+      return { first: first.winner, second };
+    };
+
+    const history1: WorkflowEvent[] = [
+      {
+        runId: "r-race-sig",
+        seq: 1,
+        tenantId: "t1",
+        eventType: "WORKFLOW_STARTED",
+        commandId: null,
+        scheduledSeq: null,
+        workerBuildId: "v1",
+        payload: { workflowName: "post-race-sig", workflowId: "wf-rs", queueName: "q", input: defaultPayloadCodec.encode({}) },
+        traceContext: null,
+        createdAt: "2026-12-22T00:00:00.000Z",
+      },
+      {
+        runId: "r-race-sig",
+        seq: 2,
+        tenantId: "t1",
+        eventType: "TIMER_STARTED",
+        commandId: "root/race:0/branch:timer/sleep:0:fast",
+        scheduledSeq: null,
+        workerBuildId: "v1",
+        payload: { timerKey: "fast", kind: "SLEEP", fireAt: "2026-12-22T00:00:05.000Z" },
+        traceContext: null,
+        createdAt: "2026-12-22T00:00:00.000Z",
+      },
+      {
+        runId: "r-race-sig",
+        seq: 3,
+        tenantId: "t1",
+        eventType: "WORKFLOW_TURN_COMPLETED",
+        commandId: null,
+        scheduledSeq: null,
+        workerBuildId: "v1",
+        payload: { commandCount: 1 },
+        traceContext: null,
+        createdAt: "2026-12-22T00:00:00.000Z",
+      },
+      {
+        runId: "r-race-sig",
+        seq: 4,
+        tenantId: "t1",
+        eventType: "TIMER_FIRED",
+        commandId: "root/race:0/branch:timer/sleep:0:fast",
+        scheduledSeq: 2,
+        workerBuildId: null,
+        payload: { timerKey: "fast", kind: "SLEEP", firedAt: "2026-12-22T00:00:05.000Z" },
+        traceContext: null,
+        createdAt: "2026-12-22T00:00:05.000Z",
+      },
+      {
+        runId: "r-race-sig",
+        seq: 5,
+        tenantId: "t1",
+        eventType: "SIGNAL_RECEIVED",
+        commandId: null,
+        scheduledSeq: null,
+        workerBuildId: null,
+        payload: { signalName: "go", idempotencyKey: "k1", payload: defaultPayloadCodec.encode("after-race") },
+        traceContext: null,
+        createdAt: "2026-12-22T00:00:06.000Z",
+      },
+    ];
+
+    const liveRes = await replayWorkflowTurn({
+      workflowRun: postRaceSignalWf,
+      input: {},
+      history: history1,
+      workerBuildId: "v1",
+    });
+    expect(liveRes.kind).toBe("COMPLETE");
+    if (liveRes.kind === "COMPLETE") {
+      expect(liveRes.output).toEqual({ first: "timer", second: "after-race" });
+    }
+    expect(deadBranchWoke).toBe(false);
+
+    // Also verify replay with recorded RACE_RESOLVED
+    const history1WithRace: WorkflowEvent[] = [
+      ...history1.slice(0, 4),
+      {
+        runId: "r-race-sig",
+        seq: 5,
+        tenantId: "t1",
+        eventType: "RACE_RESOLVED",
+        commandId: "root/race:0",
+        scheduledSeq: null,
+        workerBuildId: "v1",
+        payload: { raceId: "root/race:0", winnerBranchKey: "timer" },
+        traceContext: null,
+        createdAt: "2026-12-22T00:00:05.000Z",
+      },
+      {
+        runId: "r-race-sig",
+        seq: 6,
+        tenantId: "t1",
+        eventType: "WORKFLOW_TURN_COMPLETED",
+        commandId: null,
+        scheduledSeq: null,
+        workerBuildId: "v1",
+        payload: { commandCount: 1 },
+        traceContext: null,
+        createdAt: "2026-12-22T00:00:05.000Z",
+      },
+      {
+        ...history1[4]!,
+        seq: 7,
+      },
+    ];
+    const replayRes = await replayWorkflowTurn({
+      workflowRun: postRaceSignalWf,
+      input: {},
+      history: history1WithRace,
+      workerBuildId: "v1",
+    });
+    expect(replayRes.kind).toBe("COMPLETE");
+    if (replayRes.kind === "COMPLETE") {
+      expect(replayRes.output).toEqual({ first: "timer", second: "after-race" });
+    }
+    expect(deadBranchWoke).toBe(false);
+
+    // 2. Same-turn race win must prune newly buffered SCHEDULE_ACTIVITY from the losing branch
+    const sameTurnRaceWf = async (ctx: WorkflowContext) => {
+      const winner = await ctx.race({
+        instant: async (c) => {
+          await c.now();
+          return "instant-win";
+        },
+        slow: async (c) => c.activity(addAct, { a: 1, b: 2 }),
+      });
+      return winner;
+    };
+    const sameTurnRes = await replayWorkflowTurn({
+      workflowRun: sameTurnRaceWf,
+      input: {},
+      history: [],
+      workerBuildId: "v1",
+    });
+    expect(sameTurnRes.kind).toBe("COMPLETE");
+    if (sameTurnRes.kind === "COMPLETE") {
+      expect(sameTurnRes.commands.some((c) => c.type === "SCHEDULE_ACTIVITY")).toBe(false);
+    }
+
+    // 3. Losing branch with nested ctx.all containing an unconsumed recorded intent must NOT falsely QUARANTINE
+    //    (kills mutations dropping the nested `branchPath.startsWith(`${prefix}/`)` check)
+    const nestedLoserWf = async (ctx: WorkflowContext) => {
+      const res = await ctx.race({
+        fast: async (c) => {
+          await c.sleep("done", "1s");
+          return "ok";
+        },
+        nested: async (c) =>
+          c.all({
+            sub: async (sc) => {
+              await sc.activity(addAct, { a: 1, b: 1 });
+              // Second activity in nested branch is never reached after fast wins
+              return await sc.activity(doubleAct, 2);
+            },
+          }),
+      });
+      return res.value;
+    };
+    const nestedHistory: WorkflowEvent[] = [
+      {
+        runId: "r-nested-loser",
+        seq: 1,
+        tenantId: "t1",
+        eventType: "TIMER_STARTED",
+        commandId: "root/race:0/branch:fast/sleep:0:done",
+        scheduledSeq: null,
+        workerBuildId: "v1",
+        payload: { timerKey: "done", kind: "SLEEP", fireAt: "2026-12-22T00:00:01.000Z" },
+        traceContext: null,
+        createdAt: "2026-12-22T00:00:00.000Z",
+      },
+      {
+        runId: "r-nested-loser",
+        seq: 2,
+        tenantId: "t1",
+        eventType: "ACTIVITY_SCHEDULED",
+        commandId: "root/race:0/branch:nested/all:0/branch:sub/act:0:add",
+        scheduledSeq: null,
+        workerBuildId: "v1",
+        payload: { activityName: "add", queueName: "q", input: defaultPayloadCodec.encode({ a: 1, b: 1 }), maxAttempts: 1 },
+        traceContext: null,
+        createdAt: "2026-12-22T00:00:00.000Z",
+      },
+      {
+        // Unconsumed second intent inside the nested losing branch
+        runId: "r-nested-loser",
+        seq: 3,
+        tenantId: "t1",
+        eventType: "ACTIVITY_SCHEDULED",
+        commandId: "root/race:0/branch:nested/all:0/branch:sub/act:1:double",
+        scheduledSeq: null,
+        workerBuildId: "v1",
+        payload: { activityName: "double", queueName: "q", input: defaultPayloadCodec.encode(2), maxAttempts: 1 },
+        traceContext: null,
+        createdAt: "2026-12-22T00:00:00.000Z",
+      },
+      {
+        runId: "r-nested-loser",
+        seq: 4,
+        tenantId: "t1",
+        eventType: "WORKFLOW_TURN_COMPLETED",
+        commandId: null,
+        scheduledSeq: null,
+        workerBuildId: "v1",
+        payload: { commandCount: 3 },
+        traceContext: null,
+        createdAt: "2026-12-22T00:00:00.000Z",
+      },
+      {
+        runId: "r-nested-loser",
+        seq: 5,
+        tenantId: "t1",
+        eventType: "TIMER_FIRED",
+        commandId: "root/race:0/branch:fast/sleep:0:done",
+        scheduledSeq: 1,
+        workerBuildId: null,
+        payload: { timerKey: "done", kind: "SLEEP", firedAt: "2026-12-22T00:00:01.000Z" },
+        traceContext: null,
+        createdAt: "2026-12-22T00:00:01.000Z",
+      },
+    ];
+    const nestedRes = await replayWorkflowTurn({
+      workflowRun: nestedLoserWf,
+      input: {},
+      history: nestedHistory,
+      workerBuildId: "v1",
+    });
+    expect(nestedRes.kind).toBe("COMPLETE");
+    if (nestedRes.kind === "COMPLETE") {
+      expect(nestedRes.output).toBe("ok");
+    }
+
+    // 4. Unbounded ctx.patched loop hits guardCommandBudget() instead of hanging
+    const runawayPatchWf = async (ctx: WorkflowContext) => {
+      for (let i = 0; i < 50; i++) {
+        await ctx.patched(`p-${i}`);
+      }
+      return "done";
+    };
+    const budgetRes = await replayWorkflowTurn({
+      workflowRun: runawayPatchWf,
+      input: {},
+      history: [],
+      workerBuildId: "v1",
+      maxMicrotaskTicks: 10,
+    });
+    expect(budgetRes.kind).toBe("FAIL");
+    if (budgetRes.kind === "FAIL") {
+      expect(budgetRes.error.message).toContain("command budget guard");
+    }
+  });
 });

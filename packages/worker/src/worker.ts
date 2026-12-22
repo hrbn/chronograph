@@ -3,6 +3,7 @@ import { replayWorkflowTurn } from "@chronograph/core";
 import {
   defaultPayloadCodec,
   NonRetryableError,
+  toSerializedErrorEnvelope,
   type ClaimedTask,
   type PayloadCodec,
   type QueueMode,
@@ -139,10 +140,16 @@ export class ChronographWorker {
         const launchNext = () => {
           while (!this.stopping && active.size < this.concurrency && queue.length > 0) {
             const task = queue.shift()!;
-            const work = this.dispatchTask(task).finally(() => {
-              this.inFlight.delete(work);
-              active.delete(work);
-            });
+            const work = this.dispatchTask(task)
+              .catch((err) => {
+                if (!this.stopping) {
+                  this.onError(err);
+                }
+              })
+              .finally(() => {
+                this.inFlight.delete(work);
+                active.delete(work);
+              });
             this.inFlight.add(work);
             active.add(work);
           }
@@ -275,24 +282,52 @@ export class ChronographWorker {
           hasRaceResolution: false,
         });
         return;
-      case "COMPLETE":
+      case "COMPLETE": {
+        let encodedOutput;
+        try {
+          encodedOutput = this.codec.encode(result.output);
+        } catch (err) {
+          await this.transport.completeTask(task.id, {
+            ...baseTurnComplete,
+            outcome: "FAIL",
+            commands: result.commands,
+            error: toSerializedErrorEnvelope(err, "WORKFLOW_ERROR", false).envelope,
+            hasRaceResolution: result.hasRaceResolution,
+          });
+          return;
+        }
         await this.transport.completeTask(task.id, {
           ...baseTurnComplete,
           outcome: "COMPLETE",
           commands: result.commands,
-          output: this.codec.encode(result.output),
+          output: encodedOutput,
           hasRaceResolution: result.hasRaceResolution,
         });
         return;
-      case "CONTINUE_AS_NEW":
+      }
+      case "CONTINUE_AS_NEW": {
+        let encodedNextInput;
+        try {
+          encodedNextInput = this.codec.encode(result.nextInput);
+        } catch (err) {
+          await this.transport.completeTask(task.id, {
+            ...baseTurnComplete,
+            outcome: "FAIL",
+            commands: result.commands,
+            error: toSerializedErrorEnvelope(err, "WORKFLOW_ERROR", false).envelope,
+            hasRaceResolution: result.hasRaceResolution,
+          });
+          return;
+        }
         await this.transport.completeTask(task.id, {
           ...baseTurnComplete,
           outcome: "CONTINUE_AS_NEW",
           commands: result.commands,
-          nextInput: this.codec.encode(result.nextInput),
+          nextInput: encodedNextInput,
           hasRaceResolution: result.hasRaceResolution,
         });
         return;
+      }
       case "FAIL":
         await this.transport.completeTask(task.id, {
           ...baseTurnComplete,
