@@ -3,16 +3,18 @@ import type { TaskType, TimerKind, TraceContext, WorkflowRunStatus } from "@chro
 import { withSystemTx } from "../client.js";
 import { appendWorkflowEvent } from "./events.js";
 import {
-  archiveDeadLetterTask,
-  computeRetryBackoffMs,
   enqueueCoalescedWorkflowTurn,
   isRunnableStatus,
-  mapDeadLetterTaskInput,
   toQueueMode,
   toTurnRunRef,
-  type DeadLetterTaskRowLike,
   type WakeupHint,
-} from "./tasks.js";
+} from "./run-lifecycle.js";
+import {
+  archiveDeadLetterTask,
+  computeRetryBackoffMs,
+  mapDeadLetterTaskInput,
+  type DeadLetterTaskRowLike,
+} from "./task-settlement.js";
 
 export interface FiredTimerInfo {
   runId: string;
