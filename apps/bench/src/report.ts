@@ -168,8 +168,10 @@ export function renderBenchmarksMarkdown(bundle: BenchmarkBundle): string {
     );
     lines.push(`| Dead-Lettered Tasks | **${bundle.b5.deadLetterTasks}** | 0 |`);
     if (bundle.b5.maxRecoverySeconds !== undefined && bundle.b5.recoveryTargetSeconds !== undefined) {
+      const measured =
+        bundle.b5.maxRecoverySeconds === null ? "unmeasured" : `${bundle.b5.maxRecoverySeconds} s`;
       lines.push(
-        `| Max Lease Failover Recovery Time | **${bundle.b5.maxRecoverySeconds} s** | < ${bundle.b5.recoveryTargetSeconds} s (lease TTL + 2s) |`,
+        `| Max Lease Failover Recovery Time | **${measured}** | < ${bundle.b5.recoveryTargetSeconds} s (lease TTL + 2s) |`,
       );
     }
     lines.push(`| Total Batch Elapsed Time | ${bundle.b5.totalElapsedSeconds} s | Lease TTL ${bundle.b5.leaseTtlSeconds}s |`);

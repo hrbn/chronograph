@@ -14,26 +14,25 @@ export function KillWorkerPanel() {
   const { data, isLoading, error } = useQuery({
     queryKey: ["demo-workers"],
     queryFn: () => api.listDemoWorkers(),
-    refetchInterval: 1_500,
+    refetchInterval: (query) => {
+      if (query.state.data?.enabled === false) return false;
+      return killedInfo ? 1_500 : 4_000;
+    },
   });
 
   const killMutation = useMutation({
     mutationFn: (taskId: string) => api.killDemoWorker(taskId),
     onSuccess: (res) => {
+      const now = Date.now();
+      setNowMs(now);
       setKilledInfo({
         taskId: res.taskId,
-        killedAtMs: Date.now(),
+        killedAtMs: now,
         priorTaskIds: (data?.workers ?? []).map((w) => w.taskId),
       });
       void qc.invalidateQueries({ queryKey: ["demo-workers"] });
     },
   });
-
-  useEffect(() => {
-    if (!killedInfo) return;
-    const timer = setInterval(() => setNowMs(Date.now()), 250);
-    return () => clearInterval(timer);
-  }, [killedInfo]);
 
   const activeIds = (data?.workers ?? []).map((w) => w.taskId);
   const stoppedDisappeared = killedInfo ? !activeIds.includes(killedInfo.taskId) : false;
@@ -42,7 +41,14 @@ export function KillWorkerPanel() {
         (w) => w.taskId !== killedInfo.taskId && !killedInfo.priorTaskIds.includes(w.taskId),
       )
     : undefined;
-  const elapsedSec = killedInfo ? Math.floor((nowMs - killedInfo.killedAtMs) / 1000) : 0;
+
+  useEffect(() => {
+    if (!killedInfo || replacementTask) return;
+    const timer = setInterval(() => setNowMs(Date.now()), 250);
+    return () => clearInterval(timer);
+  }, [killedInfo, replacementTask]);
+
+  const elapsedSec = killedInfo ? Math.max(0, Math.floor((nowMs - killedInfo.killedAtMs) / 1000)) : 0;
 
   return (
     <div className="card stack">

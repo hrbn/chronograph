@@ -115,10 +115,12 @@ export async function runB2BloatSoak(opts: {
     }
   })();
 
-  // 8 concurrent workers pacing toward targetTps
+  // 8 concurrent workers pacing toward targetTps, each using its own per-worker queue lane
+  // so claimed turns and activities never mix across runs or leak orphaned task_queue rows.
   const workerCount = 8;
   const runWorker = async (idx: number) => {
     const workerId = `b2-w${idx}`;
+    const workerQueue = `${queueName}-${idx}`;
     while (Date.now() < endMs) {
       const wfId = `b2-${idx}-${randomUUID().slice(0, 8)}`;
       const t0 = performance.now();
@@ -127,7 +129,7 @@ export async function runB2BloatSoak(opts: {
         namespace: "default",
         workflowName: "bench-soak",
         workflowId: wfId,
-        queueName,
+        queueName: workerQueue,
         idempotencyKey: `idem-${wfId}`,
         input: payload,
       });
@@ -139,7 +141,7 @@ export async function runB2BloatSoak(opts: {
         claimTaskBatch(c, {
           tenantId: opts.tenantId,
           namespace: "default",
-          queueName,
+          queueName: workerQueue,
           queueMode: "live",
           taskType: "WORKFLOW_TURN",
           limit: 1,
@@ -149,7 +151,7 @@ export async function runB2BloatSoak(opts: {
       );
       if (!turn1) continue;
       const t1 = performance.now();
-      await withTenantTx(opts.apiPool, opts.tenantId, (c) =>
+      const res1 = await withTenantTx(opts.apiPool, opts.tenantId, (c) =>
         completeWorkflowTurn(c, turn1.id, {
           taskType: "WORKFLOW_TURN",
           fenceToken: turn1.fenceToken,
@@ -169,6 +171,7 @@ export async function runB2BloatSoak(opts: {
           ],
         }),
       );
+      if (!res1.ok) continue;
       windowLatencies.push(performance.now() - t1);
       totalTransitions += 1;
       windowTransitions += 1;
@@ -177,7 +180,7 @@ export async function runB2BloatSoak(opts: {
         claimTaskBatch(c, {
           tenantId: opts.tenantId,
           namespace: "default",
-          queueName,
+          queueName: workerQueue,
           queueMode: "live",
           taskType: "ACTIVITY",
           limit: 1,
@@ -187,7 +190,7 @@ export async function runB2BloatSoak(opts: {
       );
       if (!act) continue;
       const t2 = performance.now();
-      await withTenantTx(opts.apiPool, opts.tenantId, (c) =>
+      const res2 = await withTenantTx(opts.apiPool, opts.tenantId, (c) =>
         completeActivityTask(c, act.id, {
           taskType: "ACTIVITY",
           fenceToken: act.fenceToken,
@@ -195,6 +198,7 @@ export async function runB2BloatSoak(opts: {
           output: payload,
         }),
       );
+      if (!res2.ok) continue;
       windowLatencies.push(performance.now() - t2);
       totalTransitions += 1;
       windowTransitions += 1;
@@ -203,7 +207,7 @@ export async function runB2BloatSoak(opts: {
         claimTaskBatch(c, {
           tenantId: opts.tenantId,
           namespace: "default",
-          queueName,
+          queueName: workerQueue,
           queueMode: "live",
           taskType: "WORKFLOW_TURN",
           limit: 1,
@@ -213,7 +217,7 @@ export async function runB2BloatSoak(opts: {
       );
       if (!turn2) continue;
       const t3 = performance.now();
-      await withTenantTx(opts.apiPool, opts.tenantId, (c) =>
+      const res3 = await withTenantTx(opts.apiPool, opts.tenantId, (c) =>
         completeWorkflowTurn(c, turn2.id, {
           taskType: "WORKFLOW_TURN",
           fenceToken: turn2.fenceToken,
@@ -225,6 +229,7 @@ export async function runB2BloatSoak(opts: {
           output: payload,
         }),
       );
+      if (!res3.ok) continue;
       windowLatencies.push(performance.now() - t3);
       totalTransitions += 1;
       windowTransitions += 1;

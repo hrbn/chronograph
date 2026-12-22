@@ -179,7 +179,9 @@ export class RedisCoordinator {
   }
 
   /**
-   * Executes a single atomic Redis ZSET sliding-window increment when Redis is healthy.
+   * Executes an atomic Redis ZSET sliding-window check-and-increment via Lua when Redis is healthy.
+   * When `max > 0` and the window is already full, avoids adding rejected entries or extending PEXPIRE,
+   * returning `max + 1` and exact TTL until the oldest entry expires.
    * Returns `null` if Redis is unconfigured or unavailable so the caller can fall back locally.
    */
   async incrementSlidingWindow(
@@ -187,20 +189,56 @@ export class RedisCoordinator {
     member: string,
     nowMs: number,
     windowMs: number,
+    max = 0,
   ): Promise<{ count: number; ttlMs: number } | null> {
     if (!this.pub || !this.pubReady) return null;
+    const lua = `
+      local key = KEYS[1]
+      local now = tonumber(ARGV[1])
+      local windowMs = tonumber(ARGV[2])
+      local member = ARGV[3]
+      local max = tonumber(ARGV[4])
+      local cutoff = now - windowMs
+      redis.call('ZREMRANGEBYSCORE', key, '-inf', cutoff)
+      local count = redis.call('ZCARD', key)
+      local current
+      if max > 0 and count >= max then
+        current = count + 1
+      else
+        redis.call('ZADD', key, now, member)
+        redis.call('PEXPIRE', key, windowMs)
+        current = count + 1
+      end
+      local oldest = redis.call('ZRANGE', key, 0, 0, 'WITHSCORES')
+      local ttlMs = windowMs
+      if oldest and oldest[2] then
+        local oldestScore = tonumber(oldest[2])
+        if oldestScore then
+          ttlMs = math.max(1, (oldestScore + windowMs) - now)
+        end
+      end
+      return { current, ttlMs }
+    `;
     try {
-      const cutoff = nowMs - windowMs;
       const redisKey = `rl:sw:${key}`;
-      const results = await this.pub
-        .multi()
-        .zremrangebyscore(redisKey, "-inf", cutoff)
-        .zadd(redisKey, nowMs, member)
-        .zcard(redisKey)
-        .pexpire(redisKey, windowMs)
-        .exec();
-      const count = Number(results?.[2]?.[1] ?? 1);
-      return { count, ttlMs: windowMs };
+      const raw = (await this.pub.eval(
+        lua,
+        1,
+        redisKey,
+        String(nowMs),
+        String(windowMs),
+        member,
+        String(max),
+      )) as unknown;
+      if (!Array.isArray(raw) || raw.length < 2) {
+        throw new Error("Unexpected Redis rate-limit Lua response");
+      }
+      const count = Number(raw[0]);
+      const ttlMs = Number(raw[1]);
+      if (!Number.isFinite(count) || !Number.isFinite(ttlMs)) {
+        throw new Error("Non-numeric Redis rate-limit Lua response");
+      }
+      return { count, ttlMs: Math.max(1, ttlMs) };
     } catch {
       this.pubReady = false;
       this.metrics.redisDegraded.set(1);

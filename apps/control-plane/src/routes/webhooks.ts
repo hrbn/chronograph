@@ -15,6 +15,7 @@ import {
   withLinkedSpan,
   type ChronographMetrics,
 } from "@chronograph/protocol/telemetry";
+import type { SlidingWindowRateLimiter } from "../services/rate-limit.js";
 import type { WakeupBus } from "../services/wakeup.js";
 
 const MAX_REPLAY_WINDOW_SECONDS = 300; // 5 minutes
@@ -30,6 +31,7 @@ export interface WebhookRoutesDeps {
   apiPool: pg.Pool;
   wakeupBus: WakeupBus;
   metrics: ChronographMetrics;
+  rateLimiter: SlidingWindowRateLimiter;
   rateLimitPerMin?: number;
   nowSeconds?: () => number;
 }
@@ -77,14 +79,13 @@ export function registerWebhookRoutes(app: FastifyInstance, deps: WebhookRoutesD
       "/v1/webhooks/:tenantSlug/signals/:workflowId",
       {
         config: {
+          // Pre-auth IP rate limit protects DB lookups without allowing unauthenticated
+          // callers to starve a victim tenant's quota by spraying unsigned requests.
           rateLimit: {
-            max: deps.rateLimitPerMin ?? 60,
+            max: Math.max((deps.rateLimitPerMin ?? 60) * 2, 120),
             timeWindow: 60_000,
             allowList: [],
-            keyGenerator: (req) => {
-              const params = req.params as { tenantSlug?: string } | undefined;
-              return `webhook:${params?.tenantSlug ?? req.ip}`;
-            },
+            keyGenerator: (req) => `webhook:ip:${req.ip}`,
             errorResponseBuilder: (_req, ctx) => ({
               statusCode: ctx.statusCode,
               error: "Webhook rate limit exceeded",
@@ -127,6 +128,21 @@ export function registerWebhookRoutes(app: FastifyInstance, deps: WebhookRoutesD
       if (!verifyHmacSignature(tenant.webhookSecret, tsHeader, rawBody, sigHeader)) {
         deps.metrics.authFailuresTotal.inc({ status: "401", error_class: "WEBHOOK_INVALID_SIGNATURE" });
         return reply.code(401).send({ error: "Invalid webhook HMAC signature" });
+      }
+
+      // Authenticated per-tenant sliding-window rate limit enforced AFTER HMAC verification
+      const tenantLimit = deps.rateLimitPerMin ?? 60;
+      const rl = await deps.rateLimiter.increment(
+        `webhook:tenant:${tenant.tenantId}`,
+        60_000,
+        tenantLimit,
+      );
+      if (rl.current > tenantLimit) {
+        reply.header("retry-after", String(Math.ceil(rl.ttl / 1000)));
+        return reply.code(429).send({
+          statusCode: 429,
+          error: "Webhook rate limit exceeded",
+        });
       }
 
       const parsedBody = WebhookBodySchema.safeParse(req.body?.parsed);

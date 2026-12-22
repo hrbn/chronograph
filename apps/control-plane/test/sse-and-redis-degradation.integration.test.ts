@@ -9,7 +9,6 @@ import {
   runMigrations,
   withTenantTx,
 } from "@chronograph/db";
-import { defaultPayloadCodec } from "@chronograph/protocol";
 import { loadConfig } from "../src/config.js";
 import { buildControlPlaneServer } from "../src/server.js";
 import { RedisCoordinator } from "../src/services/redis.js";
@@ -292,8 +291,5 @@ describe("Ephemeral Redis Coordination, Lossless SSE & Redis Degradation (PG17 +
       }
     }
     expect(saw429).toBe(true);
-
-    // Avoid unused import lint warning on defaultPayloadCodec
-    expect(defaultPayloadCodec.encode({}).v).toBe(1);
   });
 });

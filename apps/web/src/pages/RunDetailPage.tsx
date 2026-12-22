@@ -32,11 +32,27 @@ export function RunDetailPage() {
     queryFn: () => api.getRunEvents(runId),
   });
 
+  // Reset per-run local state when navigating between runs (e.g. parent <-> fork)
   useEffect(() => {
-    if (eventsQuery.data?.events) {
-      setLiveEvents(eventsQuery.data.events);
-    }
-  }, [eventsQuery.data]);
+    setLiveEvents([]);
+    setForkTargetEvent(null);
+    setShowDiff(false);
+  }, [runId]);
+
+  useEffect(() => {
+    const incoming = eventsQuery.data?.events;
+    if (!incoming) return;
+    setLiveEvents((prev) => {
+      const bySeq = new Map<number, WorkflowEvent>();
+      for (const e of prev) {
+        if (e.runId === runId) bySeq.set(e.seq, e);
+      }
+      for (const e of incoming) {
+        if (e.runId === runId) bySeq.set(e.seq, e);
+      }
+      return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+    });
+  }, [eventsQuery.data, runId]);
 
   // Subscribe to lossless SSE stream for real-time updates (debounced run summary refresh)
   useEffect(() => {
@@ -54,9 +70,11 @@ export function RunDetailPage() {
     const onAnyEvent = (evt: MessageEvent<string>) => {
       try {
         const parsed = JSON.parse(evt.data) as WorkflowEvent;
+        if (parsed.runId !== runId) return;
         setLiveEvents((prev) => {
-          if (prev.some((e) => e.seq === parsed.seq)) return prev;
-          return [...prev, parsed].sort((a, b) => a.seq - b.seq);
+          const sameRun = prev.filter((e) => e.runId === runId);
+          if (sameRun.some((e) => e.seq === parsed.seq)) return sameRun;
+          return [...sameRun, parsed].sort((a, b) => a.seq - b.seq);
         });
         scheduleRunRefresh();
       } catch {

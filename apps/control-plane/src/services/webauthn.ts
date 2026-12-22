@@ -149,7 +149,6 @@ export class WebAuthnService {
     scheduledSeq: number;
     decision: ApprovalDecision;
     payloadDigestHex: string;
-    actorId: string;
   }): Promise<
     | { ok: true; newSignCount: number; receipt: WebAuthnReceipt }
     | { ok: false; error: string }
