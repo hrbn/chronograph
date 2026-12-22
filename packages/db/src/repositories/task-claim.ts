@@ -117,6 +117,7 @@ export async function claimTaskBatch(
   params: ClaimBatchParams,
 ): Promise<ClaimedTask[]> {
   const peekLimit = Math.max(params.limit * 4, 32);
+  const skippedRunIds = new Set<string>();
 
   for (let attempt = 0; attempt < 3; attempt++) {
     // Phase A: unlocked peek joined against runnable workflow_runs so orphaned PENDING tasks
@@ -149,10 +150,22 @@ export async function claimTaskBatch(
     if (peekRes.rows.length === 0) return [];
 
     const candidateTaskIds = peekRes.rows.map((r) => r.id);
-    const distinctRunIds = [...new Set(peekRes.rows.map((r) => r.run_id))].sort();
+    // Preserve FIFO order from peekRes when selecting up to params.limit runs so high-UUID runs
+    // cannot starve behind newer lower-UUID arrivals, then sort only the selected slice by UUID
+    // for deadlock-free ascending lock order.
+    const distinctRunsFifo: string[] = [];
+    const seenRuns = new Set<string>();
+    for (const row of peekRes.rows) {
+      if (!seenRuns.has(row.run_id)) {
+        seenRuns.add(row.run_id);
+        distinctRunsFifo.push(row.run_id);
+      }
+    }
+    const freshRunsFifo = distinctRunsFifo.filter((id) => !skippedRunIds.has(id));
+    const fifoPool = freshRunsFifo.length > 0 ? freshRunsFifo : distinctRunsFifo;
+    const targetRunIds = fifoPool.slice(0, params.limit).sort();
 
-    // 1. Lock at most params.limit workflow_runs FIRST in ascending ID order with SKIP LOCKED
-    // (every distinct run in peekRes owns >= 1 candidate task, avoiding over-locking extra runs).
+    // 1. Lock the selected FIFO slice (<= params.limit) in ascending ID order with SKIP LOCKED
     const runsRes = await client.query<{
       id: string;
       workflow_id: string;
@@ -167,11 +180,13 @@ export async function claimTaskBatch(
        WHERE id = ANY($1::uuid[])
          AND status IN ('RUNNING', 'SUSPENDED')
        ORDER BY id ASC
-       FOR UPDATE SKIP LOCKED
-       LIMIT $2`,
-      [distinctRunIds, params.limit],
+       FOR UPDATE SKIP LOCKED`,
+      [targetRunIds],
     );
-    if (runsRes.rows.length === 0) continue;
+    if (runsRes.rows.length === 0) {
+      for (const id of targetRunIds) skippedRunIds.add(id);
+      continue;
+    }
 
     const runMap = new Map(runsRes.rows.map((r) => [r.id, r]));
     const lockedRunIds = [...runMap.keys()];
@@ -284,7 +299,10 @@ export async function claimTaskBatch(
       ],
     );
 
-    if (claimed.rows.length === 0) continue;
+    if (claimed.rows.length === 0) {
+      for (const id of lockedRunIds) skippedRunIds.add(id);
+      continue;
+    }
 
     // 6. Drain locked pending_signals into workflow_events for claimed live WORKFLOW_TURN runs
     if (params.taskType === "WORKFLOW_TURN") {

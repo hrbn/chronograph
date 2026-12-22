@@ -218,6 +218,11 @@ export async function replayWorkflowTurn(opts: ReplayTurnOptions): Promise<Repla
         pendingByCommandId.delete(cmdId);
       }
     }
+    for (const cmdId of [...openScheduledByCommandId.keys()]) {
+      if (cmdId === prefix || cmdId.startsWith(slashPrefix)) {
+        openScheduledByCommandId.delete(cmdId);
+      }
+    }
     for (let i = bufferedCommands.length - 1; i >= 0; i--) {
       const c = bufferedCommands[i]!;
       if (
@@ -716,11 +721,10 @@ export async function replayWorkflowTurn(opts: ReplayTurnOptions): Promise<Repla
           winnerBranchKey: settled.winner,
         });
 
-        // Detach losing branch waiters/pending deferreds/same-turn buffered commands and emit
-        // explicit cancellations for already-recorded open commands (even when winner rejected).
+        // Emit explicit cancellations for already-recorded open commands, then detach losing
+        // branch waiters/pending deferreds/open commands/same-turn buffered commands (even when winner rejected).
         for (const loser of branchPromises) {
           if (loser.branchKey === settled.winner) continue;
-          pruneLosingRaceBranch(loser.prefix);
           for (const [cmdId, info] of openScheduledByCommandId.entries()) {
             if (!cmdId.startsWith(`${loser.prefix}/`)) continue;
             if (info.kind === "TIMER") {
@@ -742,6 +746,7 @@ export async function replayWorkflowTurn(opts: ReplayTurnOptions): Promise<Repla
             }
             openScheduledByCommandId.delete(cmdId);
           }
+          pruneLosingRaceBranch(loser.prefix);
         }
 
         if (settled.status === "rejected") {

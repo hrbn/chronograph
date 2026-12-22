@@ -5,6 +5,8 @@ import { WorkerTokenRequestSchema } from "@chronograph/protocol";
 import type { ChronographMetrics } from "@chronograph/protocol/telemetry";
 import { verifyWorkerSecret, type WorkerJwtIssuer } from "../services/jwt-issuer.js";
 
+const DUMMY_SECRET_HASH = `scrypt$00000000000000000000000000000000$${"0".repeat(64)}`;
+
 export interface WorkerAuthRoutesDeps {
   apiPool: pg.Pool;
   jwtIssuer: WorkerJwtIssuer;
@@ -43,7 +45,8 @@ export function registerWorkerAuthRoutes(
 
     const { clientId, clientSecret, workerBuildId } = parsed.data;
     const client = await lookupWorkerClient(deps.apiPool, clientId);
-    if (!client || !(await verifyWorkerSecret(clientSecret, client.secretHash))) {
+    const secretValid = await verifyWorkerSecret(clientSecret, client?.secretHash ?? DUMMY_SECRET_HASH);
+    if (!client || !secretValid) {
       deps.metrics.authFailuresTotal.inc({ status: "401", error_class: "WORKER_INVALID_CREDENTIALS" });
       return reply.code(401).send({ error: "Invalid worker client credentials" });
     }

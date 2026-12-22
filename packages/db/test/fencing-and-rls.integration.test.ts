@@ -1417,5 +1417,133 @@ describe("@chronograph/db fencing, immutability, RLS, and forks (PostgreSQL 17)"
     const qrEvents = await withTenantTx(apiPool, tenantA, (c) => listRunEvents(c, qrStart.runId, 0));
     expect(qrEvents.some((e) => e.eventType === "ACTIVITY_COMPLETED")).toBe(true);
     expect(qrEvents.some((e) => e.eventType === "TIMER_FIRED")).toBe(true);
+
+    // 6. FIFO claim fairness: an older task with a lexicographically higher UUID must be claimed before
+    //    a newer task with a lower UUID when limit=1.
+    const fifoA = await startWorkflowRun(apiPool, {
+      tenantId: tenantA,
+      workflowName: "wf-fifo",
+      workflowId: "wf-fifo-1",
+      queueName: "q-fifo",
+      input,
+    });
+    const fifoB = await startWorkflowRun(apiPool, {
+      tenantId: tenantA,
+      workflowName: "wf-fifo",
+      workflowId: "wf-fifo-2",
+      queueName: "q-fifo",
+      input,
+    });
+    const higherUuidRunId = fifoA.runId! > fifoB.runId! ? fifoA.runId! : fifoB.runId!;
+    const lowerUuidRunId = fifoA.runId! > fifoB.runId! ? fifoB.runId! : fifoA.runId!;
+    await adminPool.query(
+      "UPDATE chronograph.task_queue SET available_at = now() - interval '10 seconds' WHERE run_id = $1",
+      [higherUuidRunId],
+    );
+    await adminPool.query(
+      "UPDATE chronograph.task_queue SET available_at = now() - interval '1 second' WHERE run_id = $1",
+      [lowerUuidRunId],
+    );
+    const [fifoClaimed] = await withTenantTx(apiPool, tenantA, (c) =>
+      claimTaskBatch(c, {
+        tenantId: tenantA,
+        namespace: "default",
+        queueName: "q-fifo",
+        queueMode: "live",
+        taskType: "WORKFLOW_TURN",
+        limit: 1,
+        leaseDurationMs: 10_000,
+        workerId: "w-fifo",
+      }),
+    );
+    expect(fifoClaimed?.runId).toBe(higherUuidRunId);
+
+    // 7. db_role_tenants pinning: a role pinned to tenantA can invoke start_run_v1 / signal_run_v1
+    //    for tenantA and is rejected (42501) for tenantB even if it sets app.allowed_tenant_id.
+    const pinnedRole = "pinned_tenant_a_test_role";
+    await adminPool.query(
+      `DO $$
+       BEGIN
+         IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${pinnedRole}') THEN
+           CREATE ROLE ${pinnedRole} LOGIN PASSWORD 'pinned_test_pw';
+         END IF;
+       END $$`,
+    );
+    await adminPool.query(`GRANT USAGE ON SCHEMA chronograph TO ${pinnedRole}`);
+    await adminPool.query(
+      `GRANT EXECUTE ON FUNCTION chronograph.start_run_v1(UUID, TEXT, TEXT, TEXT, TEXT, TEXT, JSONB, JSONB) TO ${pinnedRole}`,
+    );
+    await adminPool.query(
+      `GRANT EXECUTE ON FUNCTION chronograph.signal_run_v1(UUID, TEXT, TEXT, TEXT, TEXT, JSONB, JSONB) TO ${pinnedRole}`,
+    );
+    await adminPool.query(
+      `INSERT INTO chronograph.db_role_tenants (role_name, tenant_id)
+       VALUES ($1, $2)
+       ON CONFLICT (role_name) DO UPDATE SET tenant_id = EXCLUDED.tenant_id`,
+      [pinnedRole, tenantA],
+    );
+    const pinnedUrl = new URL(container.getConnectionUri());
+    pinnedUrl.username = pinnedRole;
+    pinnedUrl.password = "pinned_test_pw";
+    const pinnedPool = createPgPool(pinnedUrl.toString(), 2);
+    try {
+      const okStart = await startWorkflowRun(pinnedPool, {
+        tenantId: tenantA,
+        workflowName: "wf-pinned",
+        workflowId: "wf-pinned-ok",
+        queueName: "q-pinned",
+        input,
+      });
+      expect(okStart.outcome).toBe("CREATED");
+
+      const okSig = await signalWorkflowRun(pinnedPool, {
+        tenantId: tenantA,
+        workflowId: "wf-pinned-ok",
+        signalName: "ping",
+        idempotencyKey: "sig-pinned-ok",
+        payload: input,
+      });
+      expect(okSig.duplicated).toBe(false);
+
+      // Attempting cross-tenant start_run_v1 or signal_run_v1 (even after setting legacy GUC) fails with 42501
+      const c = await pinnedPool.connect();
+      try {
+        await c.query("BEGIN");
+        await c.query("SELECT set_config('app.allowed_tenant_id', $1, true)", [tenantB]);
+        await expect(
+          startWorkflowRun(c, {
+            tenantId: tenantB,
+            workflowName: "wf-pinned-bad",
+            workflowId: "wf-pinned-bad",
+            queueName: "q-pinned",
+            input,
+          }),
+        ).rejects.toMatchObject({ code: "42501" });
+        await c.query("ROLLBACK");
+
+        await expect(
+          signalWorkflowRun(c, {
+            tenantId: tenantB,
+            workflowId: "wf-pinned-bad",
+            signalName: "ping",
+            idempotencyKey: "sig-pinned-bad",
+            payload: input,
+          }),
+        ).rejects.toMatchObject({ code: "42501" });
+      } finally {
+        c.release();
+      }
+    } finally {
+      await pinnedPool.end();
+      await adminPool.query("DELETE FROM chronograph.db_role_tenants WHERE role_name = $1", [pinnedRole]);
+      await adminPool.query(`REVOKE ALL ON SCHEMA chronograph FROM ${pinnedRole}`);
+      await adminPool.query(
+        `REVOKE EXECUTE ON FUNCTION chronograph.start_run_v1(UUID, TEXT, TEXT, TEXT, TEXT, TEXT, JSONB, JSONB) FROM ${pinnedRole}`,
+      );
+      await adminPool.query(
+        `REVOKE EXECUTE ON FUNCTION chronograph.signal_run_v1(UUID, TEXT, TEXT, TEXT, TEXT, JSONB, JSONB) FROM ${pinnedRole}`,
+      );
+      await adminPool.query(`DROP ROLE IF EXISTS ${pinnedRole}`);
+    }
   });
 });

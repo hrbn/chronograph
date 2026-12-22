@@ -264,18 +264,21 @@ export async function sweepExpiredLeasesBatch(
   deadLetteredTasks: DeadLetteredLeaseInfo[];
 }> {
   // Prune any orphaned PENDING tasks on terminal runs (e.g. signal_run_v1 racing terminal commit)
-  // so idx_task_queue_poll does not bloat.
+  // so idx_task_queue_poll does not bloat. Uses deterministic ordering + SKIP LOCKED for HA schedulers.
   await pool.query(
     `DELETE FROM chronograph.task_queue
-     WHERE id IN (
-       SELECT t.id
-       FROM chronograph.task_queue t
-       JOIN chronograph.workflow_runs r
-         ON r.id = t.run_id
-       WHERE t.status = 'PENDING'
-         AND r.status IN ('COMPLETED', 'FAILED', 'CANCELED', 'CONTINUED_AS_NEW')
-       LIMIT $1
-     )`,
+     WHERE status = 'PENDING'
+       AND id IN (
+         SELECT t.id
+         FROM chronograph.task_queue t
+         JOIN chronograph.workflow_runs r
+           ON r.id = t.run_id
+         WHERE t.status = 'PENDING'
+           AND r.status IN ('COMPLETED', 'FAILED', 'CANCELED', 'CONTINUED_AS_NEW')
+         ORDER BY t.id ASC
+         LIMIT $1
+         FOR UPDATE OF t SKIP LOCKED
+       )`,
     [batchSize],
   );
 
@@ -336,7 +339,8 @@ export async function sweepExpiredLeasesBatch(
       };
     }
 
-    // 5. Re-lock and re-verify expired task_queue rows
+    // 5. Re-lock and re-verify expired task_queue rows in canonical order
+    // (WORKFLOW_TURN before ACTIVITY within each run so exhausted turn failures suppress stale ACTIVITY_FAILED)
     const tasksRes = await client.query<
       DeadLetterTaskRowLike & { run_id: string; cancel_requested: boolean; lease_owner: string | null }
     >(
@@ -348,6 +352,7 @@ export async function sweepExpiredLeasesBatch(
          AND run_id = ANY($2::uuid[])
          AND status = 'LEASED'
          AND leased_until < now()
+       ORDER BY run_id ASC, CASE WHEN task_type = 'WORKFLOW_TURN' THEN 0 ELSE 1 END, id ASC
        FOR UPDATE`,
       [candidateTaskIds, [...lockedRunMap.keys()]],
     );

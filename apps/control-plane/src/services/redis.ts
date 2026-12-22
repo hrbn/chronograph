@@ -2,6 +2,44 @@ import { EventEmitter } from "node:events";
 import { Redis } from "ioredis";
 import type { ChronographMetrics } from "@chronograph/protocol/telemetry";
 
+const SLIDING_WINDOW_LUA = `
+  local key = KEYS[1]
+  local now = tonumber(ARGV[1])
+  local windowMs = tonumber(ARGV[2])
+  local member = ARGV[3]
+  local max = tonumber(ARGV[4])
+  local cutoff = now - windowMs
+  redis.call('ZREMRANGEBYSCORE', key, '-inf', cutoff)
+  local count = redis.call('ZCARD', key)
+  local current
+  if max > 0 and count >= max then
+    current = count + 1
+  else
+    redis.call('ZADD', key, now, member)
+    redis.call('PEXPIRE', key, windowMs)
+    current = count + 1
+  end
+  local oldest = redis.call('ZRANGE', key, 0, 0, 'WITHSCORES')
+  local ttlMs = windowMs
+  if oldest and oldest[2] then
+    local oldestScore = tonumber(oldest[2])
+    if oldestScore then
+      ttlMs = math.max(1, (oldestScore + windowMs) - now)
+    end
+  end
+  return { current, ttlMs }
+`;
+
+type RateLimitRedis = Redis & {
+  chronographSlidingWindow(
+    key: string,
+    nowMs: string,
+    windowMs: string,
+    member: string,
+    max: string,
+  ): Promise<unknown>;
+};
+
 export interface RedisCoordinatorOptions {
   redisUrl?: string;
   metrics: ChronographMetrics;
@@ -9,7 +47,7 @@ export interface RedisCoordinatorOptions {
 }
 
 export class RedisCoordinator {
-  private readonly pub: Redis | null;
+  private readonly pub: RateLimitRedis | null;
   private readonly sub: Redis | null;
   private readonly metrics: ChronographMetrics;
   private readonly localEmitter = new EventEmitter();
@@ -38,7 +76,11 @@ export class RedisCoordinator {
       retryStrategy: (attempt: number) => (this.closed ? null : Math.min(attempt * 200, 3_000)),
     };
 
-    this.pub = new Redis(opts.redisUrl, commonOpts);
+    this.pub = new Redis(opts.redisUrl, commonOpts) as RateLimitRedis;
+    this.pub.defineCommand("chronographSlidingWindow", {
+      numberOfKeys: 1,
+      lua: SLIDING_WINDOW_LUA,
+    });
     this.sub = new Redis(opts.redisUrl, commonOpts);
 
     const updateGauge = () => {
@@ -117,11 +159,6 @@ export class RedisCoordinator {
     }
   }
 
-  subscribe(channel: string, listener: (message: string) => void): () => void {
-    const { unsubscribe } = this.subscribeInternal(channel, listener);
-    return unsubscribe;
-  }
-
   /**
    * Registers the listener and awaits Redis SUBSCRIBE acknowledgment before resolving,
    * closing the subscribe-before-catch-up race window for lossless SSE streams.
@@ -192,44 +229,15 @@ export class RedisCoordinator {
     max = 0,
   ): Promise<{ count: number; ttlMs: number } | null> {
     if (!this.pub || !this.pubReady) return null;
-    const lua = `
-      local key = KEYS[1]
-      local now = tonumber(ARGV[1])
-      local windowMs = tonumber(ARGV[2])
-      local member = ARGV[3]
-      local max = tonumber(ARGV[4])
-      local cutoff = now - windowMs
-      redis.call('ZREMRANGEBYSCORE', key, '-inf', cutoff)
-      local count = redis.call('ZCARD', key)
-      local current
-      if max > 0 and count >= max then
-        current = count + 1
-      else
-        redis.call('ZADD', key, now, member)
-        redis.call('PEXPIRE', key, windowMs)
-        current = count + 1
-      end
-      local oldest = redis.call('ZRANGE', key, 0, 0, 'WITHSCORES')
-      local ttlMs = windowMs
-      if oldest and oldest[2] then
-        local oldestScore = tonumber(oldest[2])
-        if oldestScore then
-          ttlMs = math.max(1, (oldestScore + windowMs) - now)
-        end
-      end
-      return { current, ttlMs }
-    `;
     try {
       const redisKey = `rl:sw:${key}`;
-      const raw = (await this.pub.eval(
-        lua,
-        1,
+      const raw = await this.pub.chronographSlidingWindow(
         redisKey,
         String(nowMs),
         String(windowMs),
         member,
         String(max),
-      )) as unknown;
+      );
       if (!Array.isArray(raw) || raw.length < 2) {
         throw new Error("Unexpected Redis rate-limit Lua response");
       }
