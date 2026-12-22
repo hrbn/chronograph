@@ -255,6 +255,46 @@ importers:
         specifier: ^3.0.8
         version: 3.2.7(@types/node@22.20.8)(supports-color@7.2.0)(tsx@4.23.16)(yaml@2.9.1)
 
+  apps/bench:
+    dependencies:
+      '@aws-sdk/client-ecs':
+        specifier: ^3.777.0
+        version: 3.1194.0
+      '@chronograph/control-plane':
+        specifier: workspace:*
+        version: link:../control-plane
+      '@chronograph/core':
+        specifier: workspace:*
+        version: link:../../packages/core
+      '@chronograph/db':
+        specifier: workspace:*
+        version: link:../../packages/db
+      '@chronograph/protocol':
+        specifier: workspace:*
+        version: link:../../packages/protocol
+      '@chronograph/sdk':
+        specifier: workspace:*
+        version: link:../../packages/sdk
+      '@chronograph/worker':
+        specifier: workspace:*
+        version: link:../../packages/worker
+      pg:
+        specifier: ^8.14.1
+        version: 8.23.1
+      zod:
+        specifier: ^4.0.0
+        version: 4.6.7
+    devDependencies:
+      '@types/node':
+        specifier: ^22.13.10
+        version: 22.20.8
+      '@types/pg':
+        specifier: ^8.11.11
+        version: 8.23.1
+      typescript:
+        specifier: ^5.8.2
+        version: 5.9.3
+
   apps/control-plane:
     dependencies:
       '@aws-sdk/client-ecs':

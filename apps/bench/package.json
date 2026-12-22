@@ -1,0 +1,33 @@
+{
+  "name": "@chronograph/bench",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "b1": "tsx src/runner.ts b1",
+    "b2": "tsx src/runner.ts b2",
+    "b2:smoke": "tsx src/runner.ts b2:smoke",
+    "b3": "tsx src/runner.ts b3",
+    "b4": "tsx src/runner.ts b4",
+    "b5": "tsx src/runner.ts b5",
+    "report": "tsx src/report.ts"
+  },
+  "dependencies": {
+    "@aws-sdk/client-ecs": "^3.777.0",
+    "@chronograph/control-plane": "workspace:*",
+    "@chronograph/core": "workspace:*",
+    "@chronograph/db": "workspace:*",
+    "@chronograph/protocol": "workspace:*",
+    "@chronograph/sdk": "workspace:*",
+    "@chronograph/worker": "workspace:*",
+    "pg": "^8.14.1",
+    "zod": "^4.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.10",
+    "@types/pg": "^8.11.11",
+    "typescript": "^5.8.2"
+  }
+}
