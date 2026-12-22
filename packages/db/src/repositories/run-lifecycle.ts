@@ -14,6 +14,15 @@ export function isRunnableStatus(status: WorkflowRunStatus): boolean {
   return status === "RUNNING" || status === "SUSPENDED";
 }
 
+export function isTerminalStatus(status: WorkflowRunStatus): boolean {
+  return (
+    status === "COMPLETED" ||
+    status === "FAILED" ||
+    status === "CANCELED" ||
+    status === "CONTINUED_AS_NEW"
+  );
+}
+
 export interface TurnRunRef {
   id: string;
   tenantId: string;

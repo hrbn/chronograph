@@ -48,7 +48,6 @@ describe("@chronograph/db fencing, immutability, RLS, and forks (PostgreSQL 17)"
     adminPool = createPgPool(baseUrl, 5);
     await runMigrations(adminPool);
 
-    const parsed = new URL(baseUrl);
     const apiUrl = new URL(baseUrl);
     apiUrl.username = "chronograph_api";
     apiUrl.password = "chronograph_api_dev";
@@ -67,7 +66,6 @@ describe("@chronograph/db fencing, immutability, RLS, and forks (PostgreSQL 17)"
     );
     tenantA = aRes.rows[0]!.id;
     tenantB = bRes.rows[0]!.id;
-    void parsed;
   }, 120_000);
 
   afterAll(async () => {
@@ -1117,5 +1115,307 @@ describe("@chronograph/db fencing, immutability, RLS, and forks (PostgreSQL 17)"
     expect(retryFail.deadLettered).toBe(false);
     expect(retryFail.retryAfterMs).toBeGreaterThanOrEqual(100);
     expect(retryFail.retryWakeup?.runId).toBe(sDefault.runId);
+  });
+
+  it("enforces NOLOGIN migrator, idx_task_queue_run_id, releaseTask cancel cleanup, anti-starvation, and quarantine recovery", async () => {
+    // 1. chronograph_migrator must be NOLOGIN; idx_task_queue_run_id must exist; db_role_tenants must exist
+    const roleRes = await adminPool.query<{ rolcanlogin: boolean }>(
+      "SELECT rolcanlogin FROM pg_roles WHERE rolname = 'chronograph_migrator'",
+    );
+    expect(roleRes.rows[0]?.rolcanlogin).toBe(false);
+
+    const idxRes = await adminPool.query<{ indexname: string }>(
+      "SELECT indexname FROM pg_indexes WHERE schemaname = 'chronograph' AND indexname = 'idx_task_queue_run_id'",
+    );
+    expect(idxRes.rows).toHaveLength(1);
+
+    const rlsRes = await adminPool.query<{ relrowsecurity: boolean; relforcerowsecurity: boolean }>(
+      `SELECT c.relrowsecurity, c.relforcerowsecurity
+       FROM pg_class c
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+       WHERE n.nspname = 'chronograph' AND c.relname = 'worker_clients'`,
+    );
+    expect(rlsRes.rows[0]).toEqual({ relrowsecurity: true, relforcerowsecurity: true });
+
+    await expect(
+      apiPool.query("SELECT id FROM chronograph.tenants"),
+    ).rejects.toThrow(/permission denied/i);
+
+    // 2. Anti-starvation: 35 orphaned PENDING tasks on a quarantined run must NOT block claiming a healthy run
+    const input = defaultPayloadCodec.encode({ antiStarve: true });
+    const qStart = await startWorkflowRun(apiPool, {
+      tenantId: tenantA,
+      workflowName: "wf-starve-quarantined",
+      workflowId: "wf-starve-q",
+      queueName: "q-starve",
+      input,
+    });
+    const [qTurn] = await withTenantTx(apiPool, tenantA, (c) =>
+      claimTaskBatch(c, {
+        tenantId: tenantA,
+        namespace: "default",
+        queueName: "q-starve",
+        queueMode: "live",
+        taskType: "WORKFLOW_TURN",
+        limit: 1,
+        leaseDurationMs: 10_000,
+        workerId: "w-starve",
+      }),
+    );
+    await withTenantTx(apiPool, tenantA, (c) =>
+      completeWorkflowTurn(c, qTurn!.id, {
+        taskType: "WORKFLOW_TURN",
+        fenceToken: qTurn!.fenceToken,
+        expectedLastSeq: qTurn!.lastSeq,
+        workerBuildId: "v1",
+        outcome: "SUSPEND",
+        hasRaceResolution: false,
+        commands: Array.from({ length: 35 }, (_, idx) => ({
+          type: "SCHEDULE_ACTIVITY" as const,
+          commandId: `root/act:${idx}:fan`,
+          activityName: "fan",
+          input,
+          maxAttempts: 2,
+        })),
+      }),
+    );
+    await adminPool.query(
+      "UPDATE chronograph.workflow_runs SET status = 'QUARANTINED_NONDETERMINISM' WHERE id = $1",
+      [qStart.runId],
+    );
+
+    const healthyStart = await startWorkflowRun(apiPool, {
+      tenantId: tenantA,
+      workflowName: "wf-starve-healthy",
+      workflowId: "wf-starve-ok",
+      queueName: "q-starve",
+      input,
+    });
+    const [hTurn] = await withTenantTx(apiPool, tenantA, (c) =>
+      claimTaskBatch(c, {
+        tenantId: tenantA,
+        namespace: "default",
+        queueName: "q-starve",
+        queueMode: "live",
+        taskType: "WORKFLOW_TURN",
+        limit: 1,
+        leaseDurationMs: 10_000,
+        workerId: "w-starve",
+      }),
+    );
+    await withTenantTx(apiPool, tenantA, (c) =>
+      completeWorkflowTurn(c, hTurn!.id, {
+        taskType: "WORKFLOW_TURN",
+        fenceToken: hTurn!.fenceToken,
+        expectedLastSeq: hTurn!.lastSeq,
+        workerBuildId: "v1",
+        outcome: "SUSPEND",
+        hasRaceResolution: false,
+        commands: [
+          {
+            type: "SCHEDULE_ACTIVITY",
+            commandId: "root/act:0:healthy",
+            activityName: "healthy",
+            input,
+            maxAttempts: 2,
+          },
+        ],
+      }),
+    );
+
+    const claimedHealthy = await withTenantTx(apiPool, tenantA, (c) =>
+      claimTaskBatch(c, {
+        tenantId: tenantA,
+        namespace: "default",
+        queueName: "q-starve",
+        queueMode: "live",
+        taskType: "ACTIVITY",
+        limit: 1,
+        leaseDurationMs: 10_000,
+        workerId: "w-starve",
+      }),
+    );
+    expect(claimedHealthy).toHaveLength(1);
+    expect(claimedHealthy[0]!.runId).toBe(healthyStart.runId);
+
+    // 3. releaseTask on a cancel_requested=true task deletes it instead of creating a zombie PENDING row
+    await adminPool.query("UPDATE chronograph.task_queue SET cancel_requested = true WHERE id = $1", [
+      claimedHealthy[0]!.id,
+    ]);
+    const relRes = await withTenantTx(apiPool, tenantA, (c) =>
+      releaseTask(c, { taskId: claimedHealthy[0]!.id, fenceToken: claimedHealthy[0]!.fenceToken }),
+    );
+    expect(relRes.released).toBe(true);
+    expect(relRes.wakeup).toBeUndefined();
+    const zombieCheck = await adminPool.query("SELECT id FROM chronograph.task_queue WHERE id = $1", [
+      claimedHealthy[0]!.id,
+    ]);
+    expect(zombieCheck.rows).toHaveLength(0);
+
+    // 4. Multi-task same-run lease expiry: exhausted WORKFLOW_TURN + expired ACTIVITY in same batch
+    const multiStart = await startWorkflowRun(apiPool, {
+      tenantId: tenantA,
+      workflowName: "wf-multi-expire",
+      workflowId: "wf-multi-exp",
+      queueName: "q-multi-exp",
+      input,
+    });
+    const [mTurn1] = await withTenantTx(apiPool, tenantA, (c) =>
+      claimTaskBatch(c, {
+        tenantId: tenantA,
+        namespace: "default",
+        queueName: "q-multi-exp",
+        queueMode: "live",
+        taskType: "WORKFLOW_TURN",
+        limit: 1,
+        leaseDurationMs: 10_000,
+        workerId: "w-multi",
+      }),
+    );
+    await withTenantTx(apiPool, tenantA, (c) =>
+      completeWorkflowTurn(c, mTurn1!.id, {
+        taskType: "WORKFLOW_TURN",
+        fenceToken: mTurn1!.fenceToken,
+        expectedLastSeq: mTurn1!.lastSeq,
+        workerBuildId: "v1",
+        outcome: "SUSPEND",
+        hasRaceResolution: false,
+        commands: [
+          {
+            type: "SCHEDULE_ACTIVITY",
+            commandId: "root/act:0:m",
+            activityName: "m",
+            input,
+            maxAttempts: 2,
+          },
+        ],
+      }),
+    );
+    const [mAct] = await withTenantTx(apiPool, tenantA, (c) =>
+      claimTaskBatch(c, {
+        tenantId: tenantA,
+        namespace: "default",
+        queueName: "q-multi-exp",
+        queueMode: "live",
+        taskType: "ACTIVITY",
+        limit: 1,
+        leaseDurationMs: 10_000,
+        workerId: "w-multi",
+      }),
+    );
+    await adminPool.query(
+      `INSERT INTO chronograph.task_queue (
+         tenant_id, namespace, queue_name, queue_mode, task_type,
+         run_id, payload_json, status, lease_owner, leased_until, attempt, max_attempts
+       ) VALUES ($1, 'default', 'q-multi-exp', 'live', 'WORKFLOW_TURN',
+                 $2, '{}'::jsonb, 'LEASED', 'w-multi', now() - interval '10 seconds', 3, 3)`,
+      [tenantA, multiStart.runId],
+    );
+    await adminPool.query(
+      "UPDATE chronograph.task_queue SET leased_until = now() - interval '5 seconds', attempt = 2, max_attempts = 2 WHERE id = $1",
+      [mAct!.id],
+    );
+    await sweepExpiredLeasesBatch(systemPool, 100);
+    const multiEvents = await withTenantTx(apiPool, tenantA, (c) => listRunEvents(c, multiStart.runId, 0));
+    expect(multiEvents.some((e) => e.eventType === "WORKFLOW_FAILED")).toBe(true);
+    expect(multiEvents.some((e) => e.eventType === "ACTIVITY_FAILED")).toBe(false);
+    const remainingMultiTasks = await adminPool.query(
+      "SELECT id FROM chronograph.task_queue WHERE run_id = $1",
+      [multiStart.runId],
+    );
+    expect(remainingMultiTasks.rows).toHaveLength(0);
+
+    // 5. Quarantined run preserves in-flight activity completion and deferred timer until unquarantine
+    const qrStart = await startWorkflowRun(apiPool, {
+      tenantId: tenantA,
+      workflowName: "wf-quarantine-recover",
+      workflowId: "wf-qr-rec",
+      queueName: "q-qr-rec",
+      input,
+    });
+    const [qrTurn] = await withTenantTx(apiPool, tenantA, (c) =>
+      claimTaskBatch(c, {
+        tenantId: tenantA,
+        namespace: "default",
+        queueName: "q-qr-rec",
+        queueMode: "live",
+        taskType: "WORKFLOW_TURN",
+        limit: 1,
+        leaseDurationMs: 10_000,
+        workerId: "w-qr",
+      }),
+    );
+    await withTenantTx(apiPool, tenantA, (c) =>
+      completeWorkflowTurn(c, qrTurn!.id, {
+        taskType: "WORKFLOW_TURN",
+        fenceToken: qrTurn!.fenceToken,
+        expectedLastSeq: qrTurn!.lastSeq,
+        workerBuildId: "v1",
+        outcome: "SUSPEND",
+        hasRaceResolution: false,
+        commands: [
+          {
+            type: "SCHEDULE_ACTIVITY",
+            commandId: "root/act:0:qr",
+            activityName: "qr",
+            input,
+            maxAttempts: 2,
+          },
+          {
+            type: "START_TIMER",
+            commandId: "root/sleep:0:qr",
+            timerKey: "qr",
+            kind: "SLEEP",
+            fireAt: new Date(Date.now() - 1_000).toISOString(),
+          },
+        ],
+      }),
+    );
+    const [qrAct] = await withTenantTx(apiPool, tenantA, (c) =>
+      claimTaskBatch(c, {
+        tenantId: tenantA,
+        namespace: "default",
+        queueName: "q-qr-rec",
+        queueMode: "live",
+        taskType: "ACTIVITY",
+        limit: 1,
+        leaseDurationMs: 10_000,
+        workerId: "w-qr",
+      }),
+    );
+    await adminPool.query(
+      "UPDATE chronograph.workflow_runs SET status = 'QUARANTINED_NONDETERMINISM' WHERE id = $1",
+      [qrStart.runId],
+    );
+    // Due timer is deferred (not canceled) while quarantined
+    await sweepDueTimersBatch(systemPool, 100);
+    const deferredTimer = await adminPool.query<{ fired_at: Date | null; canceled_at: Date | null }>(
+      "SELECT fired_at, canceled_at FROM chronograph.timers WHERE run_id = $1",
+      [qrStart.runId],
+    );
+    expect(deferredTimer.rows[0]).toEqual({ fired_at: null, canceled_at: null });
+
+    // In-flight activity completion records ACTIVITY_COMPLETED without waking a turn
+    const qrActDone = await withTenantTx(apiPool, tenantA, (c) =>
+      completeActivityTask(c, qrAct!.id, {
+        taskType: "ACTIVITY",
+        fenceToken: qrAct!.fenceToken,
+        workerBuildId: "v1",
+        output: defaultPayloadCodec.encode({ recovered: true }),
+      }),
+    );
+    expect(qrActDone.ok).toBe(true);
+    expect(qrActDone.wakeups).toHaveLength(0);
+
+    // Unquarantine resumes cleanly and timer now fires
+    const unq = await withTenantTx(apiPool, tenantA, (c) =>
+      unquarantineWorkflowRun(c, { runId: qrStart.runId, actorId: "ops", reason: "deployed fix" }),
+    );
+    expect(unq.unquarantined).toBe(true);
+    const firedAfterUnq = await sweepDueTimersBatch(systemPool, 100);
+    expect(firedAfterUnq.firedCount).toBeGreaterThanOrEqual(1);
+    const qrEvents = await withTenantTx(apiPool, tenantA, (c) => listRunEvents(c, qrStart.runId, 0));
+    expect(qrEvents.some((e) => e.eventType === "ACTIVITY_COMPLETED")).toBe(true);
+    expect(qrEvents.some((e) => e.eventType === "TIMER_FIRED")).toBe(true);
   });
 });

@@ -13,6 +13,7 @@ import {
   cleanupOpenRunResources,
   enqueueCoalescedWorkflowTurn,
   isRunnableStatus,
+  isTerminalStatus,
   toQueueMode,
   toTurnRunRef,
   type WakeupHint,
@@ -59,8 +60,10 @@ export async function completeActivityTask(
   const run = runRes.rows[0];
   if (!run) return { ok: false, conflict: "FENCE_MISMATCH", wakeups: [] };
 
-  // Never append ACTIVITY_COMPLETED to terminal or quarantined runs; retire the stale activity task cleanly
-  if (!isRunnableStatus(run.status)) {
+  // Never append ACTIVITY_COMPLETED to terminal runs; retire the stale activity task cleanly.
+  // For QUARANTINED_NONDETERMINISM, record ACTIVITY_COMPLETED without coalescing a turn so
+  // unquarantineWorkflowRun resumes with the completed result intact.
+  if (isTerminalStatus(run.status)) {
     await client.query(
       `DELETE FROM chronograph.task_queue
        WHERE id = $1 AND run_id = $2 AND task_type = 'ACTIVITY' AND fence_token = $3`,
@@ -89,18 +92,20 @@ export async function completeActivityTask(
   if (!task) return { ok: false, conflict: "FENCE_MISMATCH", wakeups: [] };
 
   const wakeups: WakeupHint[] = [];
-  const { enqueued } = await enqueueCoalescedWorkflowTurn(
-    client,
-    toTurnRunRef(run, req.traceContext ?? task.trace_context),
-  );
-  if (enqueued) {
-    wakeups.push({
-      tenantId: run.tenant_id,
-      queueName: run.queue_name,
-      queueMode: toQueueMode(run.is_shadow),
-      taskType: "WORKFLOW_TURN",
-      runId: run.id,
-    });
+  if (isRunnableStatus(run.status)) {
+    const { enqueued } = await enqueueCoalescedWorkflowTurn(
+      client,
+      toTurnRunRef(run, req.traceContext ?? task.trace_context),
+    );
+    if (enqueued) {
+      wakeups.push({
+        tenantId: run.tenant_id,
+        queueName: run.queue_name,
+        queueMode: toQueueMode(run.is_shadow),
+        taskType: "WORKFLOW_TURN",
+        runId: run.id,
+      });
+    }
   }
 
   // 6. Append ACTIVITY_COMPLETED + advance last_seq
@@ -185,10 +190,12 @@ export async function archiveDeadLetterTask(
     failureReason: string;
     workerBuildId?: string | null;
   },
-): Promise<{ nextSeq: number; wakeups: WakeupHint[] }> {
+): Promise<{ nextSeq: number; runStatus: WorkflowRunStatus; wakeups: WakeupHint[] }> {
   const { task, run, error, failureReason } = opts;
   const wakeups: WakeupHint[] = [];
   const isRunnable = isRunnableStatus(run.status);
+  const isTerminal = isTerminalStatus(run.status);
+  let nextRunStatus: WorkflowRunStatus = run.status;
 
   // If an exhausted WORKFLOW_TURN fails a runnable run, cancel open approvals (#2), timers (#3),
   // and other queued tasks (#5) BEFORE deleting/archiving (#5) and appending WORKFLOW_FAILED (#6).
@@ -226,7 +233,7 @@ export async function archiveDeadLetterTask(
     ],
   );
 
-  // #5 coalesce WORKFLOW_TURN before #6 workflow_events
+  // #5 coalesce WORKFLOW_TURN before #6 workflow_events (only for runnable runs)
   if (task.taskType === "ACTIVITY" && isRunnable) {
     const { enqueued } = await enqueueCoalescedWorkflowTurn(client, {
       id: run.id,
@@ -248,8 +255,9 @@ export async function archiveDeadLetterTask(
   }
 
   // #6 workflow_events
-  const nextSeq = run.lastSeq + 1;
-  if (task.taskType === "ACTIVITY") {
+  let finalSeq = run.lastSeq;
+  if (task.taskType === "ACTIVITY" && !isTerminal) {
+    const nextSeq = run.lastSeq + 1;
     await appendWorkflowEvent(client, {
       runId: run.id,
       seq: nextSeq,
@@ -269,7 +277,9 @@ export async function archiveDeadLetterTask(
       run.id,
       nextSeq,
     ]);
-  } else if (isRunnable) {
+    finalSeq = nextSeq;
+  } else if (task.taskType === "WORKFLOW_TURN" && isRunnable) {
+    const nextSeq = run.lastSeq + 1;
     await appendWorkflowEvent(client, {
       runId: run.id,
       seq: nextSeq,
@@ -290,9 +300,11 @@ export async function archiveDeadLetterTask(
        WHERE id = $1`,
       [run.id, nextSeq, JSON.stringify(error)],
     );
+    finalSeq = nextSeq;
+    nextRunStatus = "FAILED";
   }
 
-  return { nextSeq: task.taskType === "ACTIVITY" || isRunnable ? nextSeq : run.lastSeq, wakeups };
+  return { nextSeq: finalSeq, runStatus: nextRunStatus, wakeups };
 }
 
 export function computeRetryBackoffMs(attempt: number): number {
@@ -357,8 +369,10 @@ export async function failTask(
   if (!task) return { ok: false, conflict: "FENCE_MISMATCH", deadLettered: false, wakeups: [] };
 
   const isRunnable = isRunnableStatus(run.status);
-  // Retire canceled tasks or tasks belonging to non-runnable runs cleanly without retrying or restarting
-  if (task.cancel_requested || !isRunnable) {
+  const isTerminal = isTerminalStatus(run.status);
+  // Retire canceled tasks, tasks belonging to terminal runs, or stale WORKFLOW_TURN tasks on quarantined runs.
+  // For in-flight ACTIVITY tasks on QUARANTINED_NONDETERMINISM runs, preserve retry/DLQ event recording without waking turns.
+  if (task.cancel_requested || isTerminal || (!isRunnable && task.task_type !== "ACTIVITY")) {
     await client.query("DELETE FROM chronograph.task_queue WHERE id = $1", [task.id]);
     return {
       ok: true,
@@ -391,14 +405,18 @@ export async function failTask(
       workflowName: run.workflow_name,
       runId: run.id,
       wakeups: [],
-      retryAfterMs: backoffMs,
-      retryWakeup: {
-        tenantId: task.tenant_id,
-        queueName: task.queue_name,
-        queueMode: task.queue_mode,
-        taskType: task.task_type,
-        runId: run.id,
-      },
+      ...(isRunnable
+        ? {
+            retryAfterMs: backoffMs,
+            retryWakeup: {
+              tenantId: task.tenant_id,
+              queueName: task.queue_name,
+              queueMode: task.queue_mode,
+              taskType: task.task_type,
+              runId: run.id,
+            },
+          }
+        : {}),
     };
   }
 

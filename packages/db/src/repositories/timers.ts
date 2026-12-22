@@ -5,6 +5,7 @@ import { appendWorkflowEvent } from "./events.js";
 import {
   enqueueCoalescedWorkflowTurn,
   isRunnableStatus,
+  isTerminalStatus,
   toQueueMode,
   toTurnRunRef,
   type WakeupHint,
@@ -56,12 +57,15 @@ export async function sweepDueTimersBatch(
   maxLagMs: number;
 }> {
   const candRes = await pool.query<{ id: string; run_id: string }>(
-    `SELECT id, run_id
-     FROM chronograph.timers
-     WHERE fired_at IS NULL
-       AND canceled_at IS NULL
-       AND fire_at <= now()
-     ORDER BY fire_at ASC, id ASC
+    `SELECT t.id, t.run_id
+     FROM chronograph.timers t
+     JOIN chronograph.workflow_runs r
+       ON r.id = t.run_id
+     WHERE t.fired_at IS NULL
+       AND t.canceled_at IS NULL
+       AND t.fire_at <= now()
+       AND r.status <> 'QUARANTINED_NONDETERMINISM'
+     ORDER BY t.fire_at ASC, t.id ASC
      LIMIT $1`,
     [batchSize],
   );
@@ -136,12 +140,16 @@ export async function sweepDueTimersBatch(
     for (const timer of timersRes.rows) {
       const run = lockedRunMap.get(timer.run_id)!;
 
-      // Never emit TIMER_FIRED / APPROVAL_EXPIRED / SIGNAL_TIMED_OUT on terminal or quarantined runs
-      if (!isRunnableStatus(run.status)) {
+      // Cancel unfired timers on terminal runs; defer timers on QUARANTINED_NONDETERMINISM runs
+      // so they still fire once the operator calls unquarantineWorkflowRun.
+      if (isTerminalStatus(run.status)) {
         await client.query(
           "UPDATE chronograph.timers SET canceled_at = now() WHERE id = $1",
           [timer.id],
         );
+        continue;
+      }
+      if (!isRunnableStatus(run.status)) {
         continue;
       }
 
@@ -255,6 +263,22 @@ export async function sweepExpiredLeasesBatch(
   reclaimedTasks: ReclaimedLeaseInfo[];
   deadLetteredTasks: DeadLetteredLeaseInfo[];
 }> {
+  // Prune any orphaned PENDING tasks on terminal runs (e.g. signal_run_v1 racing terminal commit)
+  // so idx_task_queue_poll does not bloat.
+  await pool.query(
+    `DELETE FROM chronograph.task_queue
+     WHERE id IN (
+       SELECT t.id
+       FROM chronograph.task_queue t
+       JOIN chronograph.workflow_runs r
+         ON r.id = t.run_id
+       WHERE t.status = 'PENDING'
+         AND r.status IN ('COMPLETED', 'FAILED', 'CANCELED', 'CONTINUED_AS_NEW')
+       LIMIT $1
+     )`,
+    [batchSize],
+  );
+
   const candRes = await pool.query<{ id: string; run_id: string }>(
     `SELECT id, run_id
      FROM chronograph.task_queue
@@ -331,8 +355,10 @@ export async function sweepExpiredLeasesBatch(
     for (const task of tasksRes.rows) {
       const run = lockedRunMap.get(task.run_id)!;
       const isRunnable = isRunnableStatus(run.status);
-      // Retire canceled tasks or tasks belonging to terminal/quarantined runs rather than retrying or dead-lettering
-      if (task.cancel_requested || !isRunnable) {
+      const isTerminal = isTerminalStatus(run.status);
+      // Retire canceled tasks, tasks belonging to terminal runs, or stale WORKFLOW_TURN tasks on quarantined runs.
+      // Preserve in-flight ACTIVITY tasks on QUARANTINED_NONDETERMINISM runs so unquarantine does not wedge.
+      if (task.cancel_requested || isTerminal || (!isRunnable && task.task_type !== "ACTIVITY")) {
         await client.query("DELETE FROM chronograph.task_queue WHERE id = $1", [task.id]);
         continue;
       }
@@ -366,13 +392,15 @@ export async function sweepExpiredLeasesBatch(
           previousOwner: task.lease_owner,
           traceContext: task.trace_context,
         });
-        wakeups.push({
-          tenantId: task.tenant_id,
-          queueName: task.queue_name,
-          queueMode: task.queue_mode,
-          taskType: task.task_type,
-          runId: task.run_id,
-        });
+        if (isRunnable) {
+          wakeups.push({
+            tenantId: task.tenant_id,
+            queueName: task.queue_name,
+            queueMode: task.queue_mode,
+            taskType: task.task_type,
+            runId: task.run_id,
+          });
+        }
       } else {
         const timeoutErr = {
           name: "LeaseExpiredError",
@@ -395,6 +423,7 @@ export async function sweepExpiredLeasesBatch(
           failureReason: "LEASE_EXPIRED_EXHAUSTED",
         });
         run.last_seq = archived.nextSeq;
+        run.status = archived.runStatus;
         wakeups.push(...archived.wakeups);
         deadLetteredTasks.push({
           taskId: task.id,
