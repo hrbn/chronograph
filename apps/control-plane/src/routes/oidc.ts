@@ -11,6 +11,7 @@ import {
   OIDC_PKCE_COOKIE_NAME,
   SESSION_COOKIE_NAME,
   signSessionToken,
+  validateCsrfHeaders,
   type PrincipalResolver,
 } from "../plugins/csrf-rbac.js";
 
@@ -190,7 +191,17 @@ export function registerOidcRoutes(app: FastifyInstance, deps: OidcRoutesDeps): 
   );
 
   // Direct Cognito USER_PASSWORD_AUTH fallback (verifies returned IdToken via JWKS)
-  app.post("/v1/auth/login/password", async (req, reply) => {
+  const handlePasswordLogin = async (
+    req: Parameters<typeof validateCsrfHeaders>[0],
+    reply: {
+      code: (n: number) => { send: (body: unknown) => unknown };
+      setCookie: (name: string, val: string, opts: Record<string, unknown>) => unknown;
+    },
+  ) => {
+    if (!validateCsrfHeaders(req, config.WEBAUTHN_ORIGIN)) {
+      metrics.authFailuresTotal.inc({ status: "403", error_class: "CSRF_REJECTED" });
+      return reply.code(403).send({ error: "CSRF validation failed (Origin/Sec-Fetch-Site mismatch)" });
+    }
     const parsed = PasswordLoginSchema.safeParse(req.body);
     if (!parsed.success) {
       return reply.code(400).send({ error: "Invalid login body", issues: parsed.error.issues });
@@ -247,9 +258,16 @@ export function registerOidcRoutes(app: FastifyInstance, deps: OidcRoutesDeps): 
       metrics.authFailuresTotal.inc({ status: "401", error_class: "OIDC_INVALID_ID_TOKEN" });
       return reply.code(401).send({ error: "IdToken verification failed" });
     }
-  });
+  };
 
-  app.post("/v1/auth/logout", async (_req, reply) => {
+  app.post("/v1/auth/login", handlePasswordLogin);
+  app.post("/v1/auth/login/password", handlePasswordLogin);
+
+  app.post("/v1/auth/logout", async (req, reply) => {
+    if (!validateCsrfHeaders(req, config.WEBAUTHN_ORIGIN)) {
+      metrics.authFailuresTotal.inc({ status: "403", error_class: "CSRF_REJECTED" });
+      return reply.code(403).send({ error: "CSRF validation failed (Origin/Sec-Fetch-Site mismatch)" });
+    }
     reply.clearCookie(SESSION_COOKIE_NAME, { path: "/" });
     return { ok: true };
   });

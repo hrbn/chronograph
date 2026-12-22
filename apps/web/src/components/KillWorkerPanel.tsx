@@ -7,32 +7,42 @@ export function KillWorkerPanel() {
   const [killedInfo, setKilledInfo] = useState<{
     taskId: string;
     killedAtMs: number;
+    priorTaskIds: string[];
   } | null>(null);
-  const [countdownSec, setCountdownSec] = useState<number>(0);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   const { data, isLoading, error } = useQuery({
     queryKey: ["demo-workers"],
     queryFn: () => api.listDemoWorkers(),
-    refetchInterval: 2_000,
+    refetchInterval: 1_500,
   });
 
   const killMutation = useMutation({
     mutationFn: (taskId: string) => api.killDemoWorker(taskId),
     onSuccess: (res) => {
-      setKilledInfo({ taskId: res.taskId, killedAtMs: Date.now() });
-      setCountdownSec(5);
+      setKilledInfo({
+        taskId: res.taskId,
+        killedAtMs: Date.now(),
+        priorTaskIds: (data?.workers ?? []).map((w) => w.taskId),
+      });
       void qc.invalidateQueries({ queryKey: ["demo-workers"] });
     },
   });
 
   useEffect(() => {
     if (!killedInfo) return;
-    const timer = setInterval(() => {
-      const elapsed = Math.floor((Date.now() - killedInfo.killedAtMs) / 1000);
-      setCountdownSec(Math.max(0, 5 - elapsed));
-    }, 250);
+    const timer = setInterval(() => setNowMs(Date.now()), 250);
     return () => clearInterval(timer);
   }, [killedInfo]);
+
+  const activeIds = (data?.workers ?? []).map((w) => w.taskId);
+  const stoppedDisappeared = killedInfo ? !activeIds.includes(killedInfo.taskId) : false;
+  const replacementTask = killedInfo
+    ? (data?.workers ?? []).find(
+        (w) => w.taskId !== killedInfo.taskId && !killedInfo.priorTaskIds.includes(w.taskId),
+      )
+    : undefined;
+  const elapsedSec = killedInfo ? Math.floor((nowMs - killedInfo.killedAtMs) / 1000) : 0;
 
   return (
     <div className="card stack">
@@ -40,8 +50,8 @@ export function KillWorkerPanel() {
         <div>
           <h3 className="card-title">Live Chaos: Kill ECS Worker</h3>
           <div className="muted" style={{ fontSize: 12 }}>
-            Force-stop an active worker task via Floci ECS <code>StopTask</code> and watch lease
-            failover + auto-replacement.
+            Force-stop an active worker task via Floci ECS <code>StopTask</code> and observe live
+            ECS replacement + lease handoff.
           </div>
         </div>
         {data?.enabled ? (
@@ -56,13 +66,18 @@ export function KillWorkerPanel() {
 
       {killedInfo && (
         <div className="banner banner-info">
-          Sent ECS <code>StopTask</code> to <code className="mono">{killedInfo.taskId}</code>.{" "}
-          {countdownSec > 0 ? (
-            <>
-              Lease TTL expiry countdown: <strong className="mono">{countdownSec}s</strong>
-            </>
+          Sent ECS <code>StopTask</code> to <code className="mono">{killedInfo.taskId}</code> (
+          <span className="mono">{elapsedSec}s</span> ago).{" "}
+          {replacementTask ? (
+            <strong>
+              Replacement worker <code className="mono">{replacementTask.taskId}</code> is RUNNING.
+            </strong>
+          ) : stoppedDisappeared ? (
+            <strong>
+              Task stopped; {activeIds.length} surviving worker(s) handling active leases.
+            </strong>
           ) : (
-            <strong>Lease reaped — replacement worker taking over active tasks.</strong>
+            <span>Awaiting ECS task stop &amp; lease reap…</span>
           )}
         </div>
       )}
@@ -90,7 +105,8 @@ export function KillWorkerPanel() {
                   {w.taskId}
                 </div>
                 <div className="muted" style={{ fontSize: 11 }}>
-                  {w.containerName ?? data.serviceName} · {w.lastStatus}
+                  {w.containerName} · {w.lastStatus} · active leases:{" "}
+                  <strong className="mono">{w.activeLeaseCount}</strong>
                 </div>
               </div>
               <button

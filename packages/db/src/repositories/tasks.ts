@@ -8,8 +8,10 @@ import {
   type FailTaskRequest,
   type MockOverridesMap,
   type QueueMode,
+  type SerializedErrorEnvelope,
   type TaskType,
   type TraceContext,
+  type WorkflowCommand,
 } from "@chronograph/protocol";
 import { appendWorkflowEvent } from "./events.js";
 
@@ -19,6 +21,60 @@ export interface WakeupHint {
   queueMode: QueueMode;
   taskType: TaskType;
   runId?: string;
+}
+
+export interface WorkerScope {
+  namespace: string;
+  allowedQueues: string[];
+  queueMode: QueueMode;
+}
+
+export async function assertRunInWorkerScope(
+  client: pg.PoolClient,
+  runId: string,
+  scope: WorkerScope,
+): Promise<{ ok: true; workflowName: string; lastSeq: number } | { ok: false; reason: "NOT_FOUND" | "FORBIDDEN" }> {
+  const res = await client.query<{
+    namespace: string;
+    queue_name: string;
+    is_shadow: boolean;
+    workflow_name: string;
+    last_seq: number;
+  }>(
+    `SELECT namespace, queue_name, is_shadow, workflow_name, last_seq
+     FROM chronograph.workflow_runs
+     WHERE id = $1`,
+    [runId],
+  );
+  const run = res.rows[0];
+  if (!run) return { ok: false, reason: "NOT_FOUND" };
+  const runMode: QueueMode = run.is_shadow ? "shadow" : "live";
+  if (
+    run.namespace !== scope.namespace ||
+    runMode !== scope.queueMode ||
+    !scope.allowedQueues.includes(run.queue_name)
+  ) {
+    return { ok: false, reason: "FORBIDDEN" };
+  }
+  return { ok: true, workflowName: run.workflow_name, lastSeq: run.last_seq };
+}
+
+export async function countActiveLeasesByWorker(
+  client: pg.PoolClient,
+): Promise<Map<string, number>> {
+  const res = await client.query<{ lease_owner: string; cnt: string }>(
+    `SELECT lease_owner, count(*)::text AS cnt
+     FROM chronograph.task_queue
+     WHERE status = 'LEASED'
+       AND lease_owner IS NOT NULL
+       AND leased_until > now()
+     GROUP BY lease_owner`,
+  );
+  const counts = new Map<string, number>();
+  for (const row of res.rows) {
+    counts.set(row.lease_owner, Number(row.cnt));
+  }
+  return counts;
 }
 
 export async function enqueueCoalescedWorkflowTurn(
@@ -73,34 +129,25 @@ export interface ClaimBatchParams {
 }
 
 /**
- * Claims a batch of PENDING tasks for a single taskType using FOR UPDATE SKIP LOCKED.
- * For claimed WORKFLOW_TURN tasks on live runs, drains unconsumed pending_signals into
- * workflow_events (SIGNAL_RECEIVED) BEFORE returning the turn so workers see them during replay.
+ * Two-phase lock-order-safe task claim:
+ *   Phase A: unlocked candidate peek on task_queue.
+ *   Phase B: strictly acquires locks in global order:
+ *     1. workflow_runs (ORDER BY id ASC FOR UPDATE SKIP LOCKED)
+ *     4. pending_signals (FOR UPDATE, for live WORKFLOW_TURN tasks)
+ *     5. task_queue (FOR UPDATE SKIP LOCKED -> LEASED)
+ *     6. workflow_events (SIGNAL_RECEIVED append for claimed runs)
+ * Retries up to 3 times if concurrent workers race on the same peeked candidates.
  */
 export async function claimTaskBatch(
   client: pg.PoolClient,
   params: ClaimBatchParams,
 ): Promise<ClaimedTask[]> {
-  const claimed = await client.query<{
-    id: string;
-    tenant_id: string;
-    namespace: string;
-    queue_name: string;
-    queue_mode: QueueMode;
-    task_type: TaskType;
-    run_id: string;
-    scheduled_seq: number | null;
-    command_id: string | null;
-    activity_name: string | null;
-    payload_json: EncodedPayload;
-    fence_token: string;
-    attempt: number;
-    max_attempts: number;
-    leased_until: Date;
-    trace_context: TraceContext | null;
-  }>(
-    `WITH candidates AS (
-       SELECT id
+  const peekLimit = Math.max(params.limit * 4, 32);
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    // Phase A: unlocked peek
+    const peekRes = await client.query<{ id: string; run_id: string }>(
+      `SELECT id, run_id
        FROM chronograph.task_queue
        WHERE tenant_id = $1
          AND namespace = $2
@@ -110,79 +157,145 @@ export async function claimTaskBatch(
          AND status = 'PENDING'
          AND available_at <= now()
        ORDER BY available_at ASC, id ASC
-       LIMIT $6
-       FOR UPDATE SKIP LOCKED
-     )
-     UPDATE chronograph.task_queue t
-     SET status = 'LEASED',
-         lease_owner = $7,
-         leased_until = now() + ($8 || ' milliseconds')::interval,
-         fence_token = t.fence_token + 1,
-         attempt = t.attempt + 1
-     FROM candidates
-     WHERE t.id = candidates.id
-     RETURNING t.id, t.tenant_id, t.namespace, t.queue_name, t.queue_mode, t.task_type,
-               t.run_id, t.scheduled_seq, t.command_id, t.activity_name, t.payload_json,
-               t.fence_token, t.attempt, t.max_attempts, t.leased_until, t.trace_context`,
-    [
-      params.tenantId,
-      params.namespace,
-      params.queueName,
-      params.queueMode,
-      params.taskType,
-      params.limit,
-      params.workerId,
-      String(params.leaseDurationMs),
-    ],
-  );
+       LIMIT $6`,
+      [
+        params.tenantId,
+        params.namespace,
+        params.queueName,
+        params.queueMode,
+        params.taskType,
+        peekLimit,
+      ],
+    );
+    if (peekRes.rows.length === 0) return [];
 
-  if (claimed.rows.length === 0) return [];
+    const candidateTaskIds = peekRes.rows.map((r) => r.id);
+    const distinctRunIds = [...new Set(peekRes.rows.map((r) => r.run_id))].sort();
 
-  // Load run metadata in sorted run_id order
-  const uniqueRunIds = [...new Set(claimed.rows.map((r) => r.run_id))].sort();
-  const runsRes = await client.query<{
-    id: string;
-    workflow_id: string;
-    workflow_name: string;
-    namespace: string;
-    is_shadow: boolean;
-    mock_overrides_json: MockOverridesMap;
-    last_seq: number;
-  }>(
-    `SELECT id, workflow_id, workflow_name, namespace, is_shadow, mock_overrides_json, last_seq
-     FROM chronograph.workflow_runs
-     WHERE id = ANY($1::uuid[])
-     ORDER BY id ASC
-     FOR UPDATE`,
-    [uniqueRunIds],
-  );
-  const runMap = new Map(runsRes.rows.map((r) => [r.id, r]));
+    // 1. Lock workflow_runs FIRST in ascending ID order with SKIP LOCKED
+    const runsRes = await client.query<{
+      id: string;
+      workflow_id: string;
+      workflow_name: string;
+      namespace: string;
+      is_shadow: boolean;
+      mock_overrides_json: MockOverridesMap;
+      last_seq: number;
+    }>(
+      `SELECT id, workflow_id, workflow_name, namespace, is_shadow, mock_overrides_json, last_seq
+       FROM chronograph.workflow_runs
+       WHERE id = ANY($1::uuid[])
+       ORDER BY id ASC
+       FOR UPDATE SKIP LOCKED`,
+      [distinctRunIds],
+    );
+    if (runsRes.rows.length === 0) continue;
 
-  // Drain pending_signals for live WORKFLOW_TURN tasks BEFORE worker replay
-  if (params.taskType === "WORKFLOW_TURN") {
-    for (const run of runsRes.rows) {
-      if (run.is_shadow) continue;
-      const sigRes = await client.query<{
+    const runMap = new Map(runsRes.rows.map((r) => [r.id, r]));
+    const lockedRunIds = [...runMap.keys()];
+
+    // 4. Lock pending_signals BEFORE task_queue for live WORKFLOW_TURN tasks
+    const pendingSignalsByRun = new Map<
+      string,
+      Array<{
         id: string;
         signal_name: string;
         idempotency_key: string;
         payload_json: EncodedPayload;
         trace_context: TraceContext | null;
-      }>(
-        `SELECT id, signal_name, idempotency_key, payload_json, trace_context
-         FROM chronograph.pending_signals
-         WHERE tenant_id = $1
-           AND namespace = $2
-           AND workflow_id = $3
-           AND consumed_at IS NULL
-         ORDER BY id ASC
-         FOR UPDATE`,
-        [params.tenantId, run.namespace, run.workflow_id],
-      );
+      }>
+    >();
 
-      if (sigRes.rows.length > 0) {
+    if (params.taskType === "WORKFLOW_TURN") {
+      for (const run of runsRes.rows) {
+        if (run.is_shadow) continue;
+        const sigRes = await client.query<{
+          id: string;
+          signal_name: string;
+          idempotency_key: string;
+          payload_json: EncodedPayload;
+          trace_context: TraceContext | null;
+        }>(
+          `SELECT id, signal_name, idempotency_key, payload_json, trace_context
+           FROM chronograph.pending_signals
+           WHERE tenant_id = $1
+             AND namespace = $2
+             AND workflow_id = $3
+             AND consumed_at IS NULL
+           ORDER BY id ASC
+           FOR UPDATE`,
+          [params.tenantId, run.namespace, run.workflow_id],
+        );
+        if (sigRes.rows.length > 0) {
+          pendingSignalsByRun.set(run.id, sigRes.rows);
+        }
+      }
+    }
+
+    // 5. Lock & transition candidate task_queue rows for the locked runs
+    const claimed = await client.query<{
+      id: string;
+      tenant_id: string;
+      namespace: string;
+      queue_name: string;
+      queue_mode: QueueMode;
+      task_type: TaskType;
+      run_id: string;
+      scheduled_seq: number | null;
+      command_id: string | null;
+      activity_name: string | null;
+      payload_json: EncodedPayload;
+      fence_token: string;
+      attempt: number;
+      max_attempts: number;
+      leased_until: Date;
+      available_at: Date;
+      server_now: Date;
+      trace_context: TraceContext | null;
+    }>(
+      `WITH candidates AS (
+         SELECT id
+         FROM chronograph.task_queue
+         WHERE id = ANY($1::bigint[])
+           AND run_id = ANY($2::uuid[])
+           AND status = 'PENDING'
+           AND available_at <= now()
+         ORDER BY available_at ASC, id ASC
+         LIMIT $3
+         FOR UPDATE SKIP LOCKED
+       )
+       UPDATE chronograph.task_queue t
+       SET status = 'LEASED',
+           lease_owner = $4,
+           leased_until = now() + ($5 || ' milliseconds')::interval,
+           fence_token = t.fence_token + 1,
+           attempt = t.attempt + 1
+       FROM candidates
+       WHERE t.id = candidates.id
+       RETURNING t.id, t.tenant_id, t.namespace, t.queue_name, t.queue_mode, t.task_type,
+                 t.run_id, t.scheduled_seq, t.command_id, t.activity_name, t.payload_json,
+                 t.fence_token, t.attempt, t.max_attempts, t.leased_until, t.available_at,
+                 now() AS server_now, t.trace_context`,
+      [
+        candidateTaskIds,
+        lockedRunIds,
+        params.limit,
+        params.workerId,
+        String(params.leaseDurationMs),
+      ],
+    );
+
+    if (claimed.rows.length === 0) continue;
+
+    // 6. Drain locked pending_signals into workflow_events for claimed live WORKFLOW_TURN runs
+    if (params.taskType === "WORKFLOW_TURN") {
+      const claimedRunIds = new Set(claimed.rows.map((r) => r.run_id));
+      for (const runId of claimedRunIds) {
+        const sigs = pendingSignalsByRun.get(runId);
+        if (!sigs || sigs.length === 0) continue;
+        const run = runMap.get(runId)!;
         let seq = run.last_seq;
-        for (const sig of sigRes.rows) {
+        for (const sig of sigs) {
           seq += 1;
           await appendWorkflowEvent(client, {
             runId: run.id,
@@ -201,7 +314,7 @@ export async function claimTaskBatch(
           `UPDATE chronograph.pending_signals
            SET consumed_at = now()
            WHERE id = ANY($1::bigint[])`,
-          [sigRes.rows.map((s) => s.id)],
+          [sigs.map((s) => s.id)],
         );
         await client.query(
           `UPDATE chronograph.workflow_runs
@@ -212,47 +325,58 @@ export async function claimTaskBatch(
         run.last_seq = seq;
       }
     }
+
+    return claimed.rows.map((row) => {
+      const run = runMap.get(row.run_id)!;
+      return {
+        id: row.id,
+        tenantId: row.tenant_id,
+        namespace: row.namespace,
+        queueName: row.queue_name,
+        queueMode: row.queue_mode,
+        taskType: row.task_type,
+        runId: row.run_id,
+        workflowName: run.workflow_name,
+        isShadow: run.is_shadow,
+        mockOverrides: run.mock_overrides_json ?? {},
+        scheduledSeq: row.scheduled_seq,
+        commandId: row.command_id,
+        activityName: row.activity_name,
+        payload: row.payload_json,
+        fenceToken: row.fence_token,
+        attempt: row.attempt,
+        maxAttempts: row.max_attempts,
+        leasedUntil: row.leased_until.toISOString(),
+        lastSeq: run.last_seq,
+        scheduledAt: row.available_at.toISOString(),
+        serverNow: row.server_now.toISOString(),
+        traceContext: row.trace_context,
+      };
+    });
   }
 
-  return claimed.rows.map((row) => {
-    const run = runMap.get(row.run_id)!;
-    return {
-      id: row.id,
-      tenantId: row.tenant_id,
-      namespace: row.namespace,
-      queueName: row.queue_name,
-      queueMode: row.queue_mode,
-      taskType: row.task_type,
-      runId: row.run_id,
-      workflowName: run.workflow_name,
-      isShadow: run.is_shadow,
-      mockOverrides: run.mock_overrides_json ?? {},
-      scheduledSeq: row.scheduled_seq,
-      commandId: row.command_id,
-      activityName: row.activity_name,
-      payload: row.payload_json,
-      fenceToken: row.fence_token,
-      attempt: row.attempt,
-      maxAttempts: row.max_attempts,
-      leasedUntil: row.leased_until.toISOString(),
-      lastSeq: run.last_seq,
-      traceContext: row.trace_context,
-    };
-  });
+  return [];
 }
 
 export async function heartbeatTask(
   client: pg.PoolClient,
-  opts: { taskId: string; fenceToken: string; leaseDurationMs: number },
+  opts: { taskId: string; fenceToken: string; leaseDurationMs: number; scope?: WorkerScope },
 ): Promise<{ ok: boolean; cancelled: boolean; leasedUntil?: string }> {
+  const scopeClause = opts.scope
+    ? " AND namespace = $4 AND queue_name = ANY($5::text[]) AND queue_mode = $6"
+    : "";
+  const params: unknown[] = [opts.taskId, opts.fenceToken, String(opts.leaseDurationMs)];
+  if (opts.scope) {
+    params.push(opts.scope.namespace, opts.scope.allowedQueues, opts.scope.queueMode);
+  }
   const res = await client.query<{ cancel_requested: boolean; leased_until: Date }>(
     `UPDATE chronograph.task_queue
      SET leased_until = now() + ($3 || ' milliseconds')::interval
      WHERE id = $1
        AND fence_token = $2
-       AND status = 'LEASED'
+       AND status = 'LEASED'${scopeClause}
      RETURNING cancel_requested, leased_until`,
-    [opts.taskId, opts.fenceToken, String(opts.leaseDurationMs)],
+    params,
   );
   const row = res.rows[0];
   if (!row) return { ok: false, cancelled: false };
@@ -261,13 +385,21 @@ export async function heartbeatTask(
 
 export async function releaseTask(
   client: pg.PoolClient,
-  opts: { taskId: string; fenceToken: string },
+  opts: { taskId: string; fenceToken: string; scope?: WorkerScope },
 ): Promise<{ released: boolean; wakeup?: WakeupHint }> {
+  const scopeClause = opts.scope
+    ? " AND namespace = $3 AND queue_name = ANY($4::text[]) AND queue_mode = $5"
+    : "";
+  const params: unknown[] = [opts.taskId, opts.fenceToken];
+  if (opts.scope) {
+    params.push(opts.scope.namespace, opts.scope.allowedQueues, opts.scope.queueMode);
+  }
   const res = await client.query<{
     tenant_id: string;
     queue_name: string;
     queue_mode: QueueMode;
     task_type: TaskType;
+    run_id: string;
   }>(
     `UPDATE chronograph.task_queue
      SET status = 'PENDING',
@@ -276,9 +408,9 @@ export async function releaseTask(
          attempt = GREATEST(0, attempt - 1)
      WHERE id = $1
        AND fence_token = $2
-       AND status = 'LEASED'
-     RETURNING tenant_id, queue_name, queue_mode, task_type`,
-    [opts.taskId, opts.fenceToken],
+       AND status = 'LEASED'${scopeClause}
+     RETURNING tenant_id, queue_name, queue_mode, task_type, run_id`,
+    params,
   );
   const row = res.rows[0];
   if (!row) return { released: false };
@@ -289,6 +421,7 @@ export async function releaseTask(
       queueName: row.queue_name,
       queueMode: row.queue_mode,
       taskType: row.task_type,
+      runId: row.run_id,
     },
   };
 }
@@ -301,30 +434,51 @@ export async function completeActivityTask(
   client: pg.PoolClient,
   taskId: string,
   req: CompleteActivityRequest,
-): Promise<{ ok: boolean; conflict?: "FENCE_MISMATCH"; wakeups: WakeupHint[]; runId?: string; lastSeq?: number }> {
-  // Unlocked lookup of run_id first so we lock workflow_runs (#1) before task_queue (#5)
-  const taskMeta = await client.query<{ run_id: string }>(
-    "SELECT run_id FROM chronograph.task_queue WHERE id = $1",
+  scope?: WorkerScope,
+): Promise<{
+  ok: boolean;
+  conflict?: "FENCE_MISMATCH" | "FORBIDDEN";
+  wakeups: WakeupHint[];
+  runId?: string;
+  workflowName?: string;
+  lastSeq?: number;
+}> {
+  const taskMeta = await client.query<{
+    run_id: string;
+    namespace: string;
+    queue_name: string;
+    queue_mode: QueueMode;
+  }>(
+    "SELECT run_id, namespace, queue_name, queue_mode FROM chronograph.task_queue WHERE id = $1",
     [taskId],
   );
-  const runId = taskMeta.rows[0]?.run_id;
-  if (!runId) return { ok: false, conflict: "FENCE_MISMATCH", wakeups: [] };
+  const meta = taskMeta.rows[0];
+  if (!meta) return { ok: false, conflict: "FENCE_MISMATCH", wakeups: [] };
+  if (
+    scope &&
+    (meta.namespace !== scope.namespace ||
+      meta.queue_mode !== scope.queueMode ||
+      !scope.allowedQueues.includes(meta.queue_name))
+  ) {
+    return { ok: false, conflict: "FORBIDDEN", wakeups: [] };
+  }
 
   // 1. Lock workflow_runs
   const runRes = await client.query<{
     id: string;
     tenant_id: string;
     namespace: string;
+    workflow_name: string;
     queue_name: string;
     is_shadow: boolean;
     status: string;
     last_seq: number;
   }>(
-    `SELECT id, tenant_id, namespace, queue_name, is_shadow, status, last_seq
+    `SELECT id, tenant_id, namespace, workflow_name, queue_name, is_shadow, status, last_seq
      FROM chronograph.workflow_runs
      WHERE id = $1
      FOR UPDATE`,
-    [runId],
+    [meta.run_id],
   );
   const run = runRes.rows[0];
   if (!run) return { ok: false, conflict: "FENCE_MISMATCH", wakeups: [] };
@@ -388,39 +542,185 @@ export async function completeActivityTask(
         queueName: run.queue_name,
         queueMode: run.is_shadow ? "shadow" : "live",
         taskType: "WORKFLOW_TURN",
+        runId: run.id,
       });
     }
   }
 
-  return { ok: true, wakeups, runId: run.id, lastSeq: nextSeq };
+  return { ok: true, wakeups, runId: run.id, workflowName: run.workflow_name, lastSeq: nextSeq };
 }
 
 /**
- * Completes a WORKFLOW_TURN task following global lock order and segmented commit rules:
- * - Non-terminal (SUSPEND): fenced on fence_token only; appends commands at current last_seq+1
- *   and atomically re-enqueues a WORKFLOW_TURN if has_pending_events or unconsumed signals exist.
- * - Terminal (COMPLETE, FAIL, CONTINUE_AS_NEW) & RACE_RESOLVED: additionally verifies
- *   expected_last_seq == workflow_runs.last_seq AND zero unconsumed live pending_signals,
- *   returning 409 Conflict (while keeping/re-enqueueing a fresh turn) so no signals are dropped.
+ * Shared dead-letter archiver used by both worker `/fail` and the expired-lease reaper.
+ * Assumes caller already holds the workflow_runs (#1) and task_queue (#5) row locks.
+ */
+export async function archiveDeadLetterTask(
+  client: pg.PoolClient,
+  opts: {
+    task: {
+      id: string;
+      tenantId: string;
+      namespace: string;
+      queueName: string;
+      queueMode: QueueMode;
+      taskType: TaskType;
+      scheduledSeq: number | null;
+      commandId: string | null;
+      activityName: string | null;
+      payloadJson: unknown;
+      attempt: number;
+      maxAttempts: number;
+      traceContext: TraceContext | null;
+    };
+    run: {
+      id: string;
+      tenantId: string;
+      namespace: string;
+      queueName: string;
+      isShadow: boolean;
+      lastSeq: number;
+    };
+    error: SerializedErrorEnvelope;
+    failureReason: string;
+    workerBuildId?: string | null;
+  },
+): Promise<{ nextSeq: number; wakeups: WakeupHint[] }> {
+  const { task, run, error, failureReason } = opts;
+  const wakeups: WakeupHint[] = [];
+
+  await client.query("DELETE FROM chronograph.task_queue WHERE id = $1", [task.id]);
+  await client.query(
+    `INSERT INTO chronograph.dead_letter_tasks (
+       original_task_id, tenant_id, namespace, queue_name, queue_mode, task_type,
+       run_id, scheduled_seq, command_id, activity_name, payload_json,
+       attempt, max_attempts, last_error, failure_reason, trace_context
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14::jsonb,$15,$16::jsonb)`,
+    [
+      task.id,
+      task.tenantId,
+      task.namespace,
+      task.queueName,
+      task.queueMode,
+      task.taskType,
+      run.id,
+      task.scheduledSeq,
+      task.commandId,
+      task.activityName,
+      JSON.stringify(task.payloadJson),
+      task.attempt,
+      task.maxAttempts,
+      JSON.stringify(error),
+      failureReason,
+      task.traceContext ? JSON.stringify(task.traceContext) : null,
+    ],
+  );
+
+  const nextSeq = run.lastSeq + 1;
+  if (task.taskType === "ACTIVITY") {
+    await appendWorkflowEvent(client, {
+      runId: run.id,
+      seq: nextSeq,
+      tenantId: run.tenantId,
+      eventType: "ACTIVITY_FAILED",
+      commandId: task.commandId,
+      scheduledSeq: task.scheduledSeq,
+      workerBuildId: opts.workerBuildId ?? null,
+      payload: {
+        activityName: task.activityName ?? "unknown",
+        error,
+      },
+      traceContext: task.traceContext,
+    });
+    await client.query("UPDATE chronograph.workflow_runs SET last_seq = $2 WHERE id = $1", [
+      run.id,
+      nextSeq,
+    ]);
+    const { enqueued } = await enqueueCoalescedWorkflowTurn(client, {
+      id: run.id,
+      tenantId: run.tenantId,
+      namespace: run.namespace,
+      queueName: run.queueName,
+      isShadow: run.isShadow,
+      traceContext: task.traceContext,
+    });
+    if (enqueued) {
+      wakeups.push({
+        tenantId: run.tenantId,
+        queueName: run.queueName,
+        queueMode: run.isShadow ? "shadow" : "live",
+        taskType: "WORKFLOW_TURN",
+        runId: run.id,
+      });
+    }
+  } else {
+    await appendWorkflowEvent(client, {
+      runId: run.id,
+      seq: nextSeq,
+      tenantId: run.tenantId,
+      eventType: "WORKFLOW_FAILED",
+      workerBuildId: opts.workerBuildId ?? null,
+      payload: { error },
+      traceContext: task.traceContext,
+    });
+    await client.query(
+      `UPDATE chronograph.workflow_runs
+       SET status = 'FAILED',
+           last_seq = $2,
+           has_pending_events = false,
+           error_json = $3::jsonb,
+           updated_at = now(),
+           completed_at = now()
+       WHERE id = $1`,
+      [run.id, nextSeq, JSON.stringify(error)],
+    );
+  }
+
+  return { nextSeq, wakeups };
+}
+
+interface PlannedCommand {
+  cmd: WorkflowCommand;
+  seq: number;
+}
+
+/**
+ * Completes a WORKFLOW_TURN task following strict global 6-table lock order:
+ *   1. workflow_runs -> 2. approval_requests -> 3. timers -> 4. pending_signals ->
+ *   5. task_queue -> 6. workflow_events.
  */
 export async function completeWorkflowTurn(
   client: pg.PoolClient,
   taskId: string,
   req: CompleteTurnRequest,
+  scope?: WorkerScope,
 ): Promise<{
   ok: boolean;
-  conflict?: "FENCE_MISMATCH" | "STALE_HISTORY";
+  conflict?: "FENCE_MISMATCH" | "STALE_HISTORY" | "FORBIDDEN";
   nextRunId?: string;
   runId?: string;
+  workflowName?: string;
   lastSeq?: number;
   wakeups: WakeupHint[];
 }> {
-  const taskMeta = await client.query<{ run_id: string }>(
-    "SELECT run_id FROM chronograph.task_queue WHERE id = $1",
+  const taskMeta = await client.query<{
+    run_id: string;
+    namespace: string;
+    queue_name: string;
+    queue_mode: QueueMode;
+  }>(
+    "SELECT run_id, namespace, queue_name, queue_mode FROM chronograph.task_queue WHERE id = $1",
     [taskId],
   );
-  const runId = taskMeta.rows[0]?.run_id;
-  if (!runId) return { ok: false, conflict: "FENCE_MISMATCH", wakeups: [] };
+  const meta = taskMeta.rows[0];
+  if (!meta) return { ok: false, conflict: "FENCE_MISMATCH", wakeups: [] };
+  if (
+    scope &&
+    (meta.namespace !== scope.namespace ||
+      meta.queue_mode !== scope.queueMode ||
+      !scope.allowedQueues.includes(meta.queue_name))
+  ) {
+    return { ok: false, conflict: "FORBIDDEN", wakeups: [] };
+  }
 
   // 1. Lock workflow_runs
   const runRes = await client.query<{
@@ -441,12 +741,30 @@ export async function completeWorkflowTurn(
      FROM chronograph.workflow_runs
      WHERE id = $1
      FOR UPDATE`,
-    [runId],
+    [meta.run_id],
   );
   const run = runRes.rows[0];
   if (!run) return { ok: false, conflict: "FENCE_MISMATCH", wakeups: [] };
 
-  // Check unconsumed live pending_signals (lock order #4)
+  // Unlocked pre-check of fence_token (re-verified authoritatively at step #5 DELETE under SAVEPOINT)
+  const peekTurn = await client.query<{
+    id: string;
+    lease_owner: string | null;
+    trace_context: TraceContext | null;
+  }>(
+    `SELECT id, lease_owner, trace_context
+     FROM chronograph.task_queue
+     WHERE id = $1
+       AND run_id = $2
+       AND task_type = 'WORKFLOW_TURN'
+       AND fence_token = $3
+       AND status = 'LEASED'`,
+    [taskId, run.id, req.fenceToken],
+  );
+  const turnPreview = peekTurn.rows[0];
+  if (!turnPreview) return { ok: false, conflict: "FENCE_MISMATCH", wakeups: [] };
+
+  // Check unconsumed live pending_signals (#4)
   let unconsumedSignals = 0;
   if (!run.is_shadow) {
     const sigCount = await client.query<{ cnt: string }>(
@@ -461,33 +779,27 @@ export async function completeWorkflowTurn(
     unconsumedSignals = Number(sigCount.rows[0]?.cnt ?? "0");
   }
 
-  // Delete leased WORKFLOW_TURN guarded by fence_token (#5)
-  const delRes = await client.query<{ id: string; lease_owner: string | null; trace_context: TraceContext | null }>(
-    `DELETE FROM chronograph.task_queue
-     WHERE id = $1
-       AND run_id = $2
-       AND task_type = 'WORKFLOW_TURN'
-       AND fence_token = $3
-       AND status = 'LEASED'
-     RETURNING id, lease_owner, trace_context`,
-    [taskId, run.id, req.fenceToken],
-  );
-  const deletedTurn = delRes.rows[0];
-  if (!deletedTurn) return { ok: false, conflict: "FENCE_MISMATCH", wakeups: [] };
-
-  const traceCtx = req.traceContext ?? deletedTurn.trace_context ?? run.trace_context;
+  const traceCtx = req.traceContext ?? turnPreview.trace_context ?? run.trace_context;
   const queueMode: QueueMode = run.is_shadow ? "shadow" : "live";
   const wakeups: WakeupHint[] = [];
 
-  // Strict sequence & signal check on terminal outcomes and ctx.race resolutions
   const requiresStrictSeq =
     req.outcome === "COMPLETE" ||
     req.outcome === "FAIL" ||
     req.outcome === "CONTINUE_AS_NEW" ||
     req.hasRaceResolution;
 
+  // Fast paths that touch only #5 (task_queue) + #1 (workflow_runs): STALE_HISTORY & QUARANTINE
   if (requiresStrictSeq && (run.last_seq !== req.expectedLastSeq || unconsumedSignals > 0)) {
-    // Re-enqueue a fresh turn immediately so the worker replays with the new events/signals
+    const delRes = await client.query<{ id: string }>(
+      `DELETE FROM chronograph.task_queue
+       WHERE id = $1 AND run_id = $2 AND task_type = 'WORKFLOW_TURN'
+         AND fence_token = $3 AND status = 'LEASED'
+       RETURNING id`,
+      [taskId, run.id, req.fenceToken],
+    );
+    if (delRes.rows.length === 0) return { ok: false, conflict: "FENCE_MISMATCH", wakeups: [] };
+
     await enqueueCoalescedWorkflowTurn(client, {
       id: run.id,
       tenantId: run.tenant_id,
@@ -501,12 +813,21 @@ export async function completeWorkflowTurn(
       queueName: run.queue_name,
       queueMode,
       taskType: "WORKFLOW_TURN",
+      runId: run.id,
     });
-    return { ok: false, conflict: "STALE_HISTORY", wakeups };
+    return { ok: false, conflict: "STALE_HISTORY", wakeups, runId: run.id, workflowName: run.workflow_name };
   }
 
-  // Handle QUARANTINE without writing to workflow_events
   if (req.outcome === "QUARANTINE") {
+    const delRes = await client.query<{ id: string }>(
+      `DELETE FROM chronograph.task_queue
+       WHERE id = $1 AND run_id = $2 AND task_type = 'WORKFLOW_TURN'
+         AND fence_token = $3 AND status = 'LEASED'
+       RETURNING id`,
+      [taskId, run.id, req.fenceToken],
+    );
+    if (delRes.rows.length === 0) return { ok: false, conflict: "FENCE_MISMATCH", wakeups: [] };
+
     await client.query(
       `UPDATE chronograph.workflow_runs
        SET status = 'QUARANTINED_NONDETERMINISM',
@@ -516,19 +837,162 @@ export async function completeWorkflowTurn(
        WHERE id = $1`,
       [run.id, JSON.stringify(req.quarantineDiff ?? {})],
     );
-    return { ok: true, wakeups };
+    return { ok: true, wakeups, runId: run.id, workflowName: run.workflow_name, lastSeq: run.last_seq };
   }
 
+  // Pre-assign deterministic sequence numbers so DB mutations execute in strict lock order:
+  // #2 approval_requests -> #3 timers -> #5 task_queue -> #6 workflow_events
   let seq = run.last_seq;
-  const append = async (
+  const turnStartSeq = ++seq;
+  const planned: PlannedCommand[] = req.commands.map((cmd) => ({ cmd, seq: ++seq }));
+
+  await client.query("SAVEPOINT sp_turn_commit");
+
+  // #2 approval_requests
+  const approvalIdBySeq = new Map<number, string>();
+  for (const { cmd, seq: cmdSeq } of planned) {
+    if (cmd.type !== "REQUEST_APPROVAL") continue;
+    const digest = canonicalJsonDigest(cmd.payload);
+    const approvalInsert = await client.query<{ id: string }>(
+      `INSERT INTO chronograph.approval_requests (
+         tenant_id, run_id, scheduled_seq, command_id, is_shadow,
+         required_role, require_passkey, payload_json, payload_digest,
+         status, expires_at, trace_context
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, 'PENDING', $10::timestamptz, $11::jsonb)
+       RETURNING id`,
+      [
+        run.tenant_id,
+        run.id,
+        cmdSeq,
+        cmd.commandId,
+        run.is_shadow,
+        cmd.requiredRole,
+        cmd.requirePasskey,
+        JSON.stringify(cmd.payload),
+        digest,
+        cmd.expiresAt,
+        traceCtx ? JSON.stringify(traceCtx) : null,
+      ],
+    );
+    approvalIdBySeq.set(cmdSeq, approvalInsert.rows[0]!.id);
+  }
+
+  // #3 timers
+  for (const { cmd, seq: cmdSeq } of planned) {
+    if (cmd.type === "CANCEL_TIMER") {
+      await client.query(
+        `UPDATE chronograph.timers
+         SET canceled_at = now()
+         WHERE run_id = $1 AND scheduled_seq = $2 AND fired_at IS NULL AND canceled_at IS NULL`,
+        [run.id, cmd.scheduledSeq],
+      );
+    } else if (cmd.type === "START_TIMER") {
+      await client.query(
+        `INSERT INTO chronograph.timers (
+           tenant_id, run_id, scheduled_seq, command_id, kind, fire_at, trace_context
+         ) VALUES ($1, $2, $3, $4, $5, $6::timestamptz, $7::jsonb)`,
+        [
+          run.tenant_id,
+          run.id,
+          cmdSeq,
+          cmd.commandId,
+          cmd.kind,
+          cmd.fireAt,
+          traceCtx ? JSON.stringify(traceCtx) : null,
+        ],
+      );
+    } else if (cmd.type === "REQUEST_APPROVAL" && cmd.expiresAt) {
+      await client.query(
+        `INSERT INTO chronograph.timers (
+           tenant_id, run_id, scheduled_seq, command_id, kind, fire_at, trace_context
+         ) VALUES ($1, $2, $3, $4, 'APPROVAL_TIMEOUT', $5::timestamptz, $6::jsonb)`,
+        [
+          run.tenant_id,
+          run.id,
+          cmdSeq,
+          cmd.commandId,
+          cmd.expiresAt,
+          traceCtx ? JSON.stringify(traceCtx) : null,
+        ],
+      );
+    }
+  }
+
+  // #5 task_queue: authoritative fenced delete of leased WORKFLOW_TURN
+  const delRes = await client.query<{ id: string; lease_owner: string | null }>(
+    `DELETE FROM chronograph.task_queue
+     WHERE id = $1
+       AND run_id = $2
+       AND task_type = 'WORKFLOW_TURN'
+       AND fence_token = $3
+       AND status = 'LEASED'
+     RETURNING id, lease_owner`,
+    [taskId, run.id, req.fenceToken],
+  );
+  const deletedTurn = delRes.rows[0];
+  if (!deletedTurn) {
+    await client.query("ROLLBACK TO SAVEPOINT sp_turn_commit");
+    await client.query("RELEASE SAVEPOINT sp_turn_commit");
+    return { ok: false, conflict: "FENCE_MISMATCH", wakeups: [] };
+  }
+  await client.query("RELEASE SAVEPOINT sp_turn_commit");
+
+  // #5 task_queue: command activity schedules & cancellations
+  for (const { cmd, seq: cmdSeq } of planned) {
+    if (cmd.type === "CANCEL_ACTIVITY") {
+      await client.query(
+        `DELETE FROM chronograph.task_queue
+         WHERE run_id = $1 AND scheduled_seq = $2 AND status = 'PENDING'`,
+        [run.id, cmd.scheduledSeq],
+      );
+      await client.query(
+        `UPDATE chronograph.task_queue
+         SET cancel_requested = true
+         WHERE run_id = $1 AND scheduled_seq = $2 AND status = 'LEASED'`,
+        [run.id, cmd.scheduledSeq],
+      );
+    } else if (cmd.type === "SCHEDULE_ACTIVITY") {
+      const activityQueue = cmd.queueName ?? run.queue_name;
+      await client.query(
+        `INSERT INTO chronograph.task_queue (
+           tenant_id, namespace, queue_name, queue_mode, task_type,
+           run_id, scheduled_seq, command_id, activity_name, payload_json,
+           status, max_attempts, trace_context
+         ) VALUES ($1, $2, $3, $4, 'ACTIVITY', $5, $6, $7, $8, $9::jsonb, 'PENDING', $10, $11::jsonb)`,
+        [
+          run.tenant_id,
+          run.namespace,
+          activityQueue,
+          queueMode,
+          run.id,
+          cmdSeq,
+          cmd.commandId,
+          cmd.activityName,
+          JSON.stringify(cmd.input),
+          cmd.maxAttempts,
+          traceCtx ? JSON.stringify(traceCtx) : null,
+        ],
+      );
+      wakeups.push({
+        tenantId: run.tenant_id,
+        queueName: activityQueue,
+        queueMode,
+        taskType: "ACTIVITY",
+        runId: run.id,
+      });
+    }
+  }
+
+  // #6 workflow_events
+  const appendAt = async (
+    targetSeq: number,
     eventType: Parameters<typeof appendWorkflowEvent>[1]["eventType"],
     payload: unknown,
     opts?: { commandId?: string | null; scheduledSeq?: number | null },
-  ): Promise<number> => {
-    seq += 1;
+  ): Promise<void> => {
     await appendWorkflowEvent(client, {
       runId: run.id,
-      seq,
+      seq: targetSeq,
       tenantId: run.tenant_id,
       eventType,
       commandId: opts?.commandId ?? null,
@@ -537,146 +1001,59 @@ export async function completeWorkflowTurn(
       payload,
       traceContext: traceCtx,
     });
-    return seq;
   };
 
-  // Turn boundary start
-  await append("WORKFLOW_TURN_STARTED", {
+  await appendAt(turnStartSeq, "WORKFLOW_TURN_STARTED", {
     turnTaskId: taskId,
     workerId: deletedTurn.lease_owner ?? "unknown",
   });
 
-  // Process buffered commands
-  for (const cmd of req.commands) {
+  for (const { cmd, seq: cmdSeq } of planned) {
     switch (cmd.type) {
-      case "SCHEDULE_ACTIVITY": {
-        const activityQueue = cmd.queueName ?? run.queue_name;
-        const scheduledSeq = await append(
+      case "SCHEDULE_ACTIVITY":
+        await appendAt(
+          cmdSeq,
           "ACTIVITY_SCHEDULED",
           {
             activityName: cmd.activityName,
-            queueName: activityQueue,
+            queueName: cmd.queueName ?? run.queue_name,
             input: cmd.input,
             maxAttempts: cmd.maxAttempts,
             timeoutMs: cmd.timeoutMs,
           },
           { commandId: cmd.commandId },
         );
-        await client.query(
-          `INSERT INTO chronograph.task_queue (
-             tenant_id, namespace, queue_name, queue_mode, task_type,
-             run_id, scheduled_seq, command_id, activity_name, payload_json,
-             status, max_attempts, trace_context
-           ) VALUES ($1, $2, $3, $4, 'ACTIVITY', $5, $6, $7, $8, $9::jsonb, 'PENDING', $10, $11::jsonb)`,
-          [
-            run.tenant_id,
-            run.namespace,
-            activityQueue,
-            queueMode,
-            run.id,
-            scheduledSeq,
-            cmd.commandId,
-            cmd.activityName,
-            JSON.stringify(cmd.input),
-            cmd.maxAttempts,
-            traceCtx ? JSON.stringify(traceCtx) : null,
-          ],
-        );
-        wakeups.push({
-          tenantId: run.tenant_id,
-          queueName: activityQueue,
-          queueMode,
-          taskType: "ACTIVITY",
-        });
         break;
-      }
-
-      case "START_TIMER": {
-        const scheduledSeq = await append(
+      case "START_TIMER":
+        await appendAt(
+          cmdSeq,
           "TIMER_STARTED",
           { timerKey: cmd.timerKey, kind: cmd.kind, fireAt: cmd.fireAt },
           { commandId: cmd.commandId },
         );
-        await client.query(
-          `INSERT INTO chronograph.timers (
-             tenant_id, run_id, scheduled_seq, command_id, kind, fire_at, trace_context
-           ) VALUES ($1, $2, $3, $4, $5, $6::timestamptz, $7::jsonb)`,
-          [
-            run.tenant_id,
-            run.id,
-            scheduledSeq,
-            cmd.commandId,
-            cmd.kind,
-            cmd.fireAt,
-            traceCtx ? JSON.stringify(traceCtx) : null,
-          ],
-        );
         break;
-      }
-
-      case "CANCEL_TIMER": {
-        await client.query(
-          `UPDATE chronograph.timers
-           SET canceled_at = now()
-           WHERE run_id = $1 AND scheduled_seq = $2 AND fired_at IS NULL AND canceled_at IS NULL`,
-          [run.id, cmd.scheduledSeq],
-        );
-        await append(
+      case "CANCEL_TIMER":
+        await appendAt(
+          cmdSeq,
           "TIMER_CANCELED",
           { timerKey: cmd.timerKey, reason: cmd.reason },
           { commandId: cmd.commandId, scheduledSeq: cmd.scheduledSeq },
         );
         break;
-      }
-
-      case "CANCEL_ACTIVITY": {
-        await client.query(
-          `DELETE FROM chronograph.task_queue
-           WHERE run_id = $1 AND scheduled_seq = $2 AND status = 'PENDING'`,
-          [run.id, cmd.scheduledSeq],
-        );
-        await client.query(
-          `UPDATE chronograph.task_queue
-           SET cancel_requested = true
-           WHERE run_id = $1 AND scheduled_seq = $2 AND status = 'LEASED'`,
-          [run.id, cmd.scheduledSeq],
-        );
-        await append(
+      case "CANCEL_ACTIVITY":
+        await appendAt(
+          cmdSeq,
           "ACTIVITY_CANCEL_REQUESTED",
           { activityName: cmd.activityName, reason: cmd.reason },
           { commandId: cmd.commandId, scheduledSeq: cmd.scheduledSeq },
         );
         break;
-      }
-
-      case "REQUEST_APPROVAL": {
-        const digest = canonicalJsonDigest(cmd.payload);
-        const approvalInsert = await client.query<{ id: string }>(
-          `INSERT INTO chronograph.approval_requests (
-             tenant_id, run_id, scheduled_seq, command_id, is_shadow,
-             required_role, require_passkey, payload_json, payload_digest,
-             status, expires_at, trace_context
-           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, 'PENDING', $10::timestamptz, $11::jsonb)
-           RETURNING id`,
-          [
-            run.tenant_id,
-            run.id,
-            seq + 1,
-            cmd.commandId,
-            run.is_shadow,
-            cmd.requiredRole,
-            cmd.requirePasskey,
-            JSON.stringify(cmd.payload),
-            digest,
-            cmd.expiresAt,
-            traceCtx ? JSON.stringify(traceCtx) : null,
-          ],
-        );
-        const approvalId = approvalInsert.rows[0]!.id;
-        const scheduledSeq = await append(
+      case "REQUEST_APPROVAL":
+        await appendAt(
+          cmdSeq,
           "APPROVAL_REQUESTED",
           {
-            approvalId,
+            approvalId: approvalIdBySeq.get(cmdSeq)!,
             approvalKey: cmd.approvalKey,
             requiredRole: cmd.requiredRole,
             requirePasskey: cmd.requirePasskey,
@@ -685,46 +1062,29 @@ export async function completeWorkflowTurn(
           },
           { commandId: cmd.commandId },
         );
-        if (cmd.expiresAt) {
-          await client.query(
-            `INSERT INTO chronograph.timers (
-               tenant_id, run_id, scheduled_seq, command_id, kind, fire_at, trace_context
-             ) VALUES ($1, $2, $3, $4, 'APPROVAL_TIMEOUT', $5::timestamptz, $6::jsonb)`,
-            [
-              run.tenant_id,
-              run.id,
-              scheduledSeq,
-              cmd.commandId,
-              cmd.expiresAt,
-              traceCtx ? JSON.stringify(traceCtx) : null,
-            ],
-          );
-        }
         break;
-      }
-
       case "RECORD_CLOCK":
-        await append(
+        await appendAt(
+          cmdSeq,
           "CLOCK_RECORDED",
           { isoTimestamp: cmd.isoTimestamp, epochMs: cmd.epochMs },
           { commandId: cmd.commandId },
         );
         break;
-
       case "RECORD_UUID":
-        await append("UUID_RECORDED", { uuid: cmd.uuid }, { commandId: cmd.commandId });
+        await appendAt(cmdSeq, "UUID_RECORDED", { uuid: cmd.uuid }, { commandId: cmd.commandId });
         break;
-
       case "RECORD_PATCH":
-        await append(
+        await appendAt(
+          cmdSeq,
           "PATCH_MARKER",
           { patchId: cmd.patchId, branchPath: cmd.branchPath },
           { commandId: cmd.commandId },
         );
         break;
-
       case "RESOLVE_RACE":
-        await append(
+        await appendAt(
+          cmdSeq,
           "RACE_RESOLVED",
           { raceId: cmd.raceId, winnerBranchKey: cmd.winnerBranchKey },
           { commandId: cmd.commandId },
@@ -736,8 +1096,10 @@ export async function completeWorkflowTurn(
   let nextRunId: string | undefined;
 
   if (req.outcome === "COMPLETE") {
-    await append("WORKFLOW_COMPLETED", { output: req.output ?? { v: 1, encoding: "superjson", data: null } });
-    await append("WORKFLOW_TURN_COMPLETED", { commandCount: req.commands.length });
+    await appendAt(++seq, "WORKFLOW_COMPLETED", {
+      output: req.output ?? { v: 1, encoding: "superjson", data: null },
+    });
+    await appendAt(++seq, "WORKFLOW_TURN_COMPLETED", { commandCount: req.commands.length });
     await client.query(
       `UPDATE chronograph.workflow_runs
        SET status = 'COMPLETED',
@@ -750,8 +1112,8 @@ export async function completeWorkflowTurn(
       [run.id, seq, JSON.stringify(req.output ?? null)],
     );
   } else if (req.outcome === "FAIL") {
-    await append("WORKFLOW_FAILED", { error: req.error });
-    await append("WORKFLOW_TURN_COMPLETED", { commandCount: req.commands.length });
+    await appendAt(++seq, "WORKFLOW_FAILED", { error: req.error });
+    await appendAt(++seq, "WORKFLOW_TURN_COMPLETED", { commandCount: req.commands.length });
     await client.query(
       `UPDATE chronograph.workflow_runs
        SET status = 'FAILED',
@@ -765,7 +1127,6 @@ export async function completeWorkflowTurn(
     );
   } else if (req.outcome === "CONTINUE_AS_NEW") {
     const nextInput = req.nextInput ?? { v: 1, encoding: "superjson", data: null };
-    // Transition current run FIRST so partial unique index uq_runs_active_workflow_id frees workflow_id
     await client.query(
       `UPDATE chronograph.workflow_runs
        SET status = 'CONTINUED_AS_NEW',
@@ -817,8 +1178,8 @@ export async function completeWorkflowTurn(
       traceContext: traceCtx,
     });
 
-    await append("WORKFLOW_CONTINUED_AS_NEW", { nextRunId, nextInput });
-    await append("WORKFLOW_TURN_COMPLETED", { commandCount: req.commands.length });
+    await appendAt(++seq, "WORKFLOW_CONTINUED_AS_NEW", { nextRunId, nextInput });
+    await appendAt(++seq, "WORKFLOW_TURN_COMPLETED", { commandCount: req.commands.length });
 
     await client.query(
       `UPDATE chronograph.workflow_runs
@@ -847,10 +1208,11 @@ export async function completeWorkflowTurn(
       queueName: run.queue_name,
       queueMode,
       taskType: "WORKFLOW_TURN",
+      runId: nextRunId,
     });
   } else {
     // SUSPEND (non-terminal)
-    await append("WORKFLOW_TURN_COMPLETED", { commandCount: req.commands.length });
+    await appendAt(++seq, "WORKFLOW_TURN_COMPLETED", { commandCount: req.commands.length });
     const nextStatus = run.has_pending_events || unconsumedSignals > 0 ? "RUNNING" : "SUSPENDED";
     const statusChanged = nextStatus !== run.status;
 
@@ -879,6 +1241,7 @@ export async function completeWorkflowTurn(
         queueName: run.queue_name,
         queueMode,
         taskType: "WORKFLOW_TURN",
+        runId: run.id,
       });
     }
   }
@@ -887,6 +1250,7 @@ export async function completeWorkflowTurn(
     ok: true,
     ...(nextRunId !== undefined ? { nextRunId } : {}),
     runId: run.id,
+    workflowName: run.workflow_name,
     lastSeq: seq,
     wakeups,
   };
@@ -901,31 +1265,56 @@ export async function failTask(
   client: pg.PoolClient,
   taskId: string,
   req: FailTaskRequest,
-): Promise<{ ok: boolean; deadLettered: boolean; wakeups: WakeupHint[] }> {
-  const taskMeta = await client.query<{ run_id: string }>(
-    "SELECT run_id FROM chronograph.task_queue WHERE id = $1",
+  scope?: WorkerScope,
+): Promise<{
+  ok: boolean;
+  conflict?: "FENCE_MISMATCH" | "FORBIDDEN";
+  deadLettered: boolean;
+  queueName?: string;
+  taskType?: TaskType;
+  workflowName?: string;
+  runId?: string;
+  lastSeq?: number;
+  wakeups: WakeupHint[];
+}> {
+  const taskMeta = await client.query<{
+    run_id: string;
+    namespace: string;
+    queue_name: string;
+    queue_mode: QueueMode;
+  }>(
+    "SELECT run_id, namespace, queue_name, queue_mode FROM chronograph.task_queue WHERE id = $1",
     [taskId],
   );
-  const runId = taskMeta.rows[0]?.run_id;
-  if (!runId) return { ok: false, deadLettered: false, wakeups: [] };
+  const meta = taskMeta.rows[0];
+  if (!meta) return { ok: false, conflict: "FENCE_MISMATCH", deadLettered: false, wakeups: [] };
+  if (
+    scope &&
+    (meta.namespace !== scope.namespace ||
+      meta.queue_mode !== scope.queueMode ||
+      !scope.allowedQueues.includes(meta.queue_name))
+  ) {
+    return { ok: false, conflict: "FORBIDDEN", deadLettered: false, wakeups: [] };
+  }
 
   // 1. Lock workflow_runs
   const runRes = await client.query<{
     id: string;
     tenant_id: string;
     namespace: string;
+    workflow_name: string;
     queue_name: string;
     is_shadow: boolean;
     last_seq: number;
   }>(
-    `SELECT id, tenant_id, namespace, queue_name, is_shadow, last_seq
+    `SELECT id, tenant_id, namespace, workflow_name, queue_name, is_shadow, last_seq
      FROM chronograph.workflow_runs
      WHERE id = $1
      FOR UPDATE`,
-    [runId],
+    [meta.run_id],
   );
   const run = runRes.rows[0];
-  if (!run) return { ok: false, deadLettered: false, wakeups: [] };
+  if (!run) return { ok: false, conflict: "FENCE_MISMATCH", deadLettered: false, wakeups: [] };
 
   // 5. Lock task_queue row guarded by fence_token
   const taskRes = await client.query<{
@@ -952,9 +1341,7 @@ export async function failTask(
     [taskId, req.fenceToken],
   );
   const task = taskRes.rows[0];
-  if (!task) return { ok: false, deadLettered: false, wakeups: [] };
-
-  const wakeups: WakeupHint[] = [];
+  if (!task) return { ok: false, conflict: "FENCE_MISMATCH", deadLettered: false, wakeups: [] };
 
   if (req.retryable && task.attempt < task.max_attempts) {
     const backoffMs = computeRetryBackoffMs(task.attempt);
@@ -968,96 +1355,54 @@ export async function failTask(
        WHERE id = $1`,
       [task.id, String(backoffMs), JSON.stringify(req.error)],
     );
-    return { ok: true, deadLettered: false, wakeups };
+    return {
+      ok: true,
+      deadLettered: false,
+      queueName: task.queue_name,
+      taskType: task.task_type,
+      workflowName: run.workflow_name,
+      runId: run.id,
+      wakeups: [],
+    };
   }
 
-  // Exhausted or non-retryable -> delete from task_queue & archive in dead_letter_tasks
-  await client.query("DELETE FROM chronograph.task_queue WHERE id = $1", [task.id]);
-  await client.query(
-    `INSERT INTO chronograph.dead_letter_tasks (
-       original_task_id, tenant_id, namespace, queue_name, queue_mode, task_type,
-       run_id, scheduled_seq, command_id, activity_name, payload_json,
-       attempt, max_attempts, last_error, failure_reason, trace_context
-     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14::jsonb,$15,$16::jsonb)`,
-    [
-      task.id,
-      task.tenant_id,
-      task.namespace,
-      task.queue_name,
-      task.queue_mode,
-      task.task_type,
-      run.id,
-      task.scheduled_seq,
-      task.command_id,
-      task.activity_name,
-      JSON.stringify(task.payload_json),
-      task.attempt,
-      task.max_attempts,
-      JSON.stringify(req.error),
-      req.retryable ? "MAX_ATTEMPTS_EXHAUSTED" : "NON_RETRYABLE_ERROR",
-      task.trace_context ? JSON.stringify(task.trace_context) : null,
-    ],
-  );
-
-  const nextSeq = run.last_seq + 1;
-  if (task.task_type === "ACTIVITY") {
-    await appendWorkflowEvent(client, {
-      runId: run.id,
-      seq: nextSeq,
-      tenantId: run.tenant_id,
-      eventType: "ACTIVITY_FAILED",
-      commandId: task.command_id,
+  const archived = await archiveDeadLetterTask(client, {
+    task: {
+      id: task.id,
+      tenantId: task.tenant_id,
+      namespace: task.namespace,
+      queueName: task.queue_name,
+      queueMode: task.queue_mode,
+      taskType: task.task_type,
       scheduledSeq: task.scheduled_seq,
-      workerBuildId: req.workerBuildId,
-      payload: {
-        activityName: task.activity_name ?? "unknown",
-        error: req.error,
-      },
+      commandId: task.command_id,
+      activityName: task.activity_name,
+      payloadJson: task.payload_json,
+      attempt: task.attempt,
+      maxAttempts: task.max_attempts,
       traceContext: task.trace_context,
-    });
-    await client.query("UPDATE chronograph.workflow_runs SET last_seq = $2 WHERE id = $1", [
-      run.id,
-      nextSeq,
-    ]);
-    const { enqueued } = await enqueueCoalescedWorkflowTurn(client, {
+    },
+    run: {
       id: run.id,
       tenantId: run.tenant_id,
       namespace: run.namespace,
       queueName: run.queue_name,
       isShadow: run.is_shadow,
-      traceContext: task.trace_context,
-    });
-    if (enqueued) {
-      wakeups.push({
-        tenantId: run.tenant_id,
-        queueName: run.queue_name,
-        queueMode: run.is_shadow ? "shadow" : "live",
-        taskType: "WORKFLOW_TURN",
-      });
-    }
-  } else {
-    // Exhausted WORKFLOW_TURN transitions the run to FAILED instead of wedging RUNNING
-    await appendWorkflowEvent(client, {
-      runId: run.id,
-      seq: nextSeq,
-      tenantId: run.tenant_id,
-      eventType: "WORKFLOW_FAILED",
-      workerBuildId: req.workerBuildId,
-      payload: { error: req.error },
-      traceContext: task.trace_context,
-    });
-    await client.query(
-      `UPDATE chronograph.workflow_runs
-       SET status = 'FAILED',
-           last_seq = $2,
-           has_pending_events = false,
-           error_json = $3::jsonb,
-           updated_at = now(),
-           completed_at = now()
-       WHERE id = $1`,
-      [run.id, nextSeq, JSON.stringify(req.error)],
-    );
-  }
+      lastSeq: run.last_seq,
+    },
+    error: req.error,
+    failureReason: req.retryable ? "MAX_ATTEMPTS_EXHAUSTED" : "NON_RETRYABLE_ERROR",
+    workerBuildId: req.workerBuildId,
+  });
 
-  return { ok: true, deadLettered: true, wakeups };
+  return {
+    ok: true,
+    deadLettered: true,
+    queueName: task.queue_name,
+    taskType: task.task_type,
+    workflowName: run.workflow_name,
+    runId: run.id,
+    lastSeq: archived.nextSeq,
+    wakeups: archived.wakeups,
+  };
 }

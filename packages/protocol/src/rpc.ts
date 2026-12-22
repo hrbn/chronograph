@@ -137,6 +137,8 @@ export interface ClaimedTask {
   maxAttempts: number;
   leasedUntil: string;
   lastSeq: number;
+  scheduledAt?: string | undefined;
+  serverNow?: string | undefined;
   traceContext: TraceContext | null;
 }
 
@@ -254,6 +256,7 @@ export type SignalRunRequest = z.infer<typeof SignalRunRequestSchema>;
 
 export const ForkRunRequestSchema = z.object({
   forkedFromSeq: z.number().int().positive(),
+  overrideSeq: z.number().int().positive().optional(),
   stepOverride: z.unknown().optional(),
   syntheticSignals: z
     .array(
@@ -292,7 +295,7 @@ export const ApprovalChallengeRequestSchema = z.object({
 });
 
 export const ApprovalDecideRequestSchema = z.object({
-  challengeId: z.string().uuid(),
+  challengeId: z.string().uuid().optional(),
   decision: z.enum(["APPROVED", "REJECTED"]),
   reason: z.string().max(1_000).optional(),
   assertion: z.unknown().optional(),
@@ -340,10 +343,12 @@ export interface DemoWorkerInfo {
   taskArn: string;
   lastStatus: string;
   startedAt: string | null;
+  containerName: string;
   activeLeaseCount: number;
 }
 
 export interface DemoWorkersResponse {
+  enabled: boolean;
   cluster: string;
   serviceName: string;
   workers: DemoWorkerInfo[];

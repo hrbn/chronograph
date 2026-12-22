@@ -5,11 +5,13 @@ import cookie from "@fastify/cookie";
 import fastifyStatic from "@fastify/static";
 import Fastify, { type FastifyInstance } from "fastify";
 import type pg from "pg";
-import { createPgPool } from "@chronograph/db";
+import { createPgPool, setDbPoolWaitObserver } from "@chronograph/db";
 import { createChronographMetrics, type ChronographMetrics } from "@chronograph/protocol/telemetry";
 import type { ControlPlaneConfig } from "./config.js";
 import {
   createSessionAndRbacResolver,
+  SESSION_COOKIE_NAME,
+  verifySessionToken,
   type PrincipalResolver,
 } from "./plugins/csrf-rbac.js";
 import { createWorkerAuthVerifier, type WorkerAuthVerifier } from "./plugins/worker-auth.js";
@@ -54,6 +56,7 @@ export async function buildControlPlaneServer(deps: ControlPlaneServerDeps): Pro
   const apiPool = deps.apiPool ?? createPgPool(deps.config.DATABASE_URL_API, 25);
   const ownsPool = !deps.apiPool;
   const metrics = deps.metrics ?? createChronographMetrics();
+  setDbPoolWaitObserver((seconds) => metrics.dbPoolWaitSeconds.observe(seconds));
 
   const redis =
     deps.redis ??
@@ -97,21 +100,28 @@ export async function buildControlPlaneServer(deps: ControlPlaneServerDeps): Pro
 
   await app.register(cookie);
 
-  // Per-IP API rate limiting using Redis with automatic in-memory fallback when Redis is degraded
+  // Per-tenant / per-IP sliding-window API rate limiting on /v1/* routes (excluding worker RPC, webhooks, health, and SPA static assets)
   app.addHook("onRequest", async (req, reply) => {
     const url = req.url;
     if (
+      !url.startsWith("/v1/") ||
       url.startsWith("/v1/worker/") ||
-      url.startsWith("/v1/webhooks/") ||
-      url === "/livez" ||
-      url === "/readyz" ||
-      url === "/metrics" ||
-      url === "/.well-known/jwks.json"
+      url.startsWith("/v1/webhooks/")
     ) {
       return;
     }
+    let tenantKey: string | null = null;
+    const sessionCookie = req.cookies?.[SESSION_COOKIE_NAME];
+    if (sessionCookie) {
+      const claims = await verifySessionToken(deps.config.CHRONOGRAPH_SESSION_SECRET, sessionCookie);
+      if (claims) tenantKey = claims.tenantId;
+    } else if (deps.config.CHRONOGRAPH_AUTH_MODE === "dev") {
+      const hdr = req.headers["x-chronograph-tenant-id"];
+      if (typeof hdr === "string" && hdr.length > 0) tenantKey = hdr;
+    }
+    const rateKey = tenantKey ? `api:tenant:${tenantKey}` : `api:ip:${req.ip}`;
     const rl = await redis.checkRateLimit(
-      `api:${req.ip}`,
+      rateKey,
       deps.config.RATE_LIMIT_API_PER_MIN,
       60_000,
     );
@@ -148,6 +158,7 @@ export async function buildControlPlaneServer(deps: ControlPlaneServerDeps): Pro
   registerForkRoutes(app, { apiPool, wakeupBus, resolvePrincipal });
   registerDemoChaosRoutes(app, {
     config: deps.config,
+    apiPool,
     resolvePrincipal,
     ...(deps.ecsClient !== undefined ? { ecsClient: deps.ecsClient } : {}),
   });

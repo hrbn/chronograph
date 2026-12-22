@@ -66,6 +66,3 @@ export function createWorkerAuthVerifier(
     };
   };
 }
-
-/** Backwards-compatible alias for Phase 1–2 callers */
-export const createDevWorkerAuthVerifier = createWorkerAuthVerifier;

@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
-import type { WorkflowEvent } from "@chronograph/protocol";
+import { WORKFLOW_EVENT_TYPES, type WorkflowEvent } from "@chronograph/protocol";
 import { api } from "../api/client";
 import { DiffViewer } from "../components/DiffViewer";
 import { ForkModal } from "../components/ForkModal";
@@ -38,11 +38,19 @@ export function RunDetailPage() {
     }
   }, [eventsQuery.data]);
 
-  // Subscribe to lossless SSE stream for real-time updates
+  // Subscribe to lossless SSE stream for real-time updates (debounced run summary refresh)
   useEffect(() => {
     const es = new EventSource(`/v1/runs/${encodeURIComponent(runId)}/stream`, {
       withCredentials: true,
     });
+    let invalidateTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleRunRefresh = () => {
+      if (invalidateTimer) return;
+      invalidateTimer = setTimeout(() => {
+        invalidateTimer = null;
+        void qc.invalidateQueries({ queryKey: ["run", runId] });
+      }, 200);
+    };
     const onAnyEvent = (evt: MessageEvent<string>) => {
       try {
         const parsed = JSON.parse(evt.data) as WorkflowEvent;
@@ -50,40 +58,17 @@ export function RunDetailPage() {
           if (prev.some((e) => e.seq === parsed.seq)) return prev;
           return [...prev, parsed].sort((a, b) => a.seq - b.seq);
         });
-        void qc.invalidateQueries({ queryKey: ["run", runId] });
+        scheduleRunRefresh();
       } catch {
         // ignore malformed frames
       }
     };
 
-    const eventTypes = [
-      "WORKFLOW_STARTED",
-      "WORKFLOW_TURN_STARTED",
-      "WORKFLOW_TURN_COMPLETED",
-      "ACTIVITY_SCHEDULED",
-      "ACTIVITY_COMPLETED",
-      "ACTIVITY_FAILED",
-      "TIMER_STARTED",
-      "TIMER_FIRED",
-      "SIGNAL_RECEIVED",
-      "SIGNAL_TIMED_OUT",
-      "APPROVAL_REQUESTED",
-      "APPROVAL_RESOLVED",
-      "APPROVAL_EXPIRED",
-      "CLOCK_RECORDED",
-      "UUID_RECORDED",
-      "PATCH_MARKER",
-      "RACE_RESOLVED",
-      "WORKFLOW_UNQUARANTINED",
-      "WORKFLOW_COMPLETED",
-      "WORKFLOW_FAILED",
-      "WORKFLOW_CANCELED",
-      "WORKFLOW_CONTINUED_AS_NEW",
-    ];
-    for (const type of eventTypes) {
+    for (const type of WORKFLOW_EVENT_TYPES) {
       es.addEventListener(type, onAnyEvent as EventListener);
     }
     return () => {
+      if (invalidateTimer) clearTimeout(invalidateTimer);
       es.close();
     };
   }, [runId, qc]);
@@ -212,6 +197,7 @@ export function RunDetailPage() {
         <ForkModal
           parentRunId={runId}
           event={forkTargetEvent}
+          events={liveEvents}
           onClose={() => setForkTargetEvent(null)}
           onForkCreated={(newRunId) => {
             setForkTargetEvent(null);

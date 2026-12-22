@@ -8,7 +8,12 @@ import {
   type QueueMode,
   type TaskType,
 } from "@chronograph/protocol";
-import { getTracer, withLinkedSpan } from "@chronograph/protocol/telemetry";
+import {
+  getTracer,
+  injectTraceContext,
+  withLinkedSpan,
+  type ChronographMetrics,
+} from "@chronograph/protocol/telemetry";
 import type { AnyActivityDefinition, AnyWorkflowDefinition } from "@chronograph/sdk";
 import { executeActivityTask } from "./activity-runner.js";
 import type { WorkerTransport } from "./transport.js";
@@ -27,6 +32,7 @@ export interface ChronographWorkerOptions {
   maxBatchSize?: number;
   concurrency?: number;
   codec?: PayloadCodec;
+  metrics?: ChronographMetrics;
   onError?: (err: unknown) => void;
 }
 
@@ -39,11 +45,12 @@ export class ChronographWorker {
   private readonly workflows = new Map<string, AnyWorkflowDefinition>();
   private readonly activities = new Map<string, AnyActivityDefinition>();
   private readonly leaseDurationMs: number;
-  private readonly pollWaitMs: number;
+  private readonly explicitPollWaitMs: number | undefined;
   private readonly drainTimeoutMs: number;
   private readonly maxBatchSize: number;
   private readonly concurrency: number;
   private readonly codec: PayloadCodec;
+  private readonly metrics: ChronographMetrics | undefined;
   private readonly onError: (err: unknown) => void;
 
   private running = false;
@@ -59,11 +66,12 @@ export class ChronographWorker {
     this.workerId = opts.workerId ?? process.env.CHRONOGRAPH_WORKER_ID ?? `worker-${randomUUID().slice(0, 8)}`;
     this.workerBuildId = opts.workerBuildId ?? process.env.CHRONOGRAPH_WORKER_BUILD_ID ?? "dev";
     this.leaseDurationMs = opts.leaseDurationMs ?? 30_000;
-    this.pollWaitMs = opts.pollWaitMs ?? 5_000;
+    this.explicitPollWaitMs = opts.pollWaitMs;
     this.drainTimeoutMs = opts.drainTimeoutMs ?? 30_000;
     this.maxBatchSize = opts.maxBatchSize ?? 5;
     this.concurrency = Math.max(1, opts.concurrency ?? 1);
     this.codec = opts.codec ?? defaultPayloadCodec;
+    this.metrics = opts.metrics;
     this.onError = opts.onError ?? (() => {});
 
     for (const wf of opts.workflows ?? []) {
@@ -90,6 +98,7 @@ export class ChronographWorker {
   async stop(): Promise<void> {
     if (!this.running || this.stopping) return;
     this.stopping = true;
+    const drainStartedAt = performance.now();
 
     const drainTimer = setTimeout(() => {
       this.drainAbort.abort(new Error("SIGTERM drain timeout reached"));
@@ -101,9 +110,16 @@ export class ChronographWorker {
       await Promise.allSettled([...this.inFlight]);
     } finally {
       clearTimeout(drainTimer);
+      this.metrics?.workerDrainDurationSeconds.observe((performance.now() - drainStartedAt) / 1000);
       this.running = false;
       await this.transport.close();
     }
+  }
+
+  private nextPollWaitMs(): number {
+    if (this.explicitPollWaitMs !== undefined) return this.explicitPollWaitMs;
+    // Jittered 10–15s long-poll window when Redis wake-ups are enabled
+    return 10_000 + Math.floor(Math.random() * 5_000);
   }
 
   private async runPollLoop(taskType: TaskType): Promise<void> {
@@ -114,7 +130,7 @@ export class ChronographWorker {
           taskType,
           limit: this.maxBatchSize,
           leaseDurationMs: this.leaseDurationMs,
-          waitMs: this.pollWaitMs,
+          waitMs: this.nextPollWaitMs(),
           workerId: this.workerId,
         });
 
@@ -224,13 +240,21 @@ export class ChronographWorker {
         ? this.codec.decode(startedEvent.payload.input)
         : undefined;
 
+    const jsReplayStart = performance.now();
     const result = await replayWorkflowTurn({
       workflowRun: (ctx, rawInput) => workflow.run(ctx, rawInput as never),
       input,
       history: events,
       workerBuildId: this.workerBuildId,
       codec: this.codec,
+      ...(task.serverNow !== undefined ? { nowFn: () => new Date(task.serverNow!) } : {}),
     });
+    this.metrics?.replayDurationSeconds.observe(
+      { phase: "js_replay" },
+      (performance.now() - jsReplayStart) / 1000,
+    );
+
+    const traceContext = injectTraceContext();
 
     if (result.kind === "QUARANTINE") {
       await this.transport.completeTask(task.id, {
@@ -242,6 +266,7 @@ export class ChronographWorker {
         commands: [],
         quarantineDiff: result.diff,
         hasRaceResolution: false,
+        traceContext,
       });
       return;
     }
@@ -256,6 +281,7 @@ export class ChronographWorker {
         commands: result.commands,
         output: this.codec.encode(result.output),
         hasRaceResolution: result.hasRaceResolution,
+        traceContext,
       });
       return;
     }
@@ -270,6 +296,7 @@ export class ChronographWorker {
         commands: result.commands,
         nextInput: this.codec.encode(result.nextInput),
         hasRaceResolution: result.hasRaceResolution,
+        traceContext,
       });
       return;
     }
@@ -284,6 +311,7 @@ export class ChronographWorker {
         commands: result.commands,
         error: result.error,
         hasRaceResolution: result.hasRaceResolution,
+        traceContext,
       });
       return;
     }
@@ -296,6 +324,7 @@ export class ChronographWorker {
       outcome: "SUSPEND",
       commands: result.commands,
       hasRaceResolution: result.hasRaceResolution,
+      traceContext,
     });
   }
 }

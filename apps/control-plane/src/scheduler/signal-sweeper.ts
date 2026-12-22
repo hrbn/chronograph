@@ -1,6 +1,7 @@
 import type pg from "pg";
 import { sweepUnconsumedSignalsBatch, type WakeupHint } from "@chronograph/db";
 import type { ChronographMetrics } from "@chronograph/protocol/telemetry";
+import { sleepAbortable } from "./sleep.js";
 
 export interface SignalSweeperOptions {
   pool: pg.Pool;
@@ -69,20 +70,4 @@ export class SignalSweeper {
       await sleepAbortable(this.intervalMs, signal);
     }
   }
-}
-
-function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
-  if (signal.aborted) return Promise.resolve();
-  return new Promise((resolve) => {
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    timer.unref?.();
-    const onAbort = () => {
-      clearTimeout(timer);
-      resolve();
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
 }

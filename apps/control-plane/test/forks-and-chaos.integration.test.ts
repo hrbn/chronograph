@@ -188,6 +188,15 @@ describe("Disjoint CoW Forking, Shadow Isolation & ECS Kill-Worker Routes (Postg
       )!;
       expect(fetchCompleted).toBeDefined();
 
+      // 1b. Forking at a mid-turn/open-command event (ACTIVITY_SCHEDULED) MUST be rejected with 400
+      const fetchScheduled = parentEvents.find((e) => e.eventType === "ACTIVITY_SCHEDULED")!;
+      const badCutRes = await app.inject({
+        method: "POST",
+        url: `/v1/runs/${parentId}/fork`,
+        payload: { forkedFromSeq: fetchScheduled.seq },
+      });
+      expect(badCutRes.statusCode).toBe(400);
+
       // 2. Shadow fork WITHOUT mocking disburse-funds -> MUST fail closed with UnmockedShadowActivityError!
       const unmockedForkRes = await app.inject({
         method: "POST",

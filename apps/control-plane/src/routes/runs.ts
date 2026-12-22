@@ -11,17 +11,19 @@ import {
   withTenantTx,
 } from "@chronograph/db";
 import {
-  defaultPayloadCodec,
-  EncodedPayloadSchema,
+  coerceEncodedPayload,
+  isUuid,
   TraceContextSchema,
+  type TenantRole,
 } from "@chronograph/protocol";
 import { getTracer, injectTraceContext, withLinkedSpan } from "@chronograph/protocol/telemetry";
-import { enforcePrincipal, type PrincipalResolver } from "../plugins/csrf-rbac.js";
+import {
+  ALL_READ_ROLES,
+  enforcePrincipal,
+  OPERATOR_ROLES,
+  type PrincipalResolver,
+} from "../plugins/csrf-rbac.js";
 import type { WakeupBus } from "../services/wakeup.js";
-
-const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-export type ApiAuthResolver = PrincipalResolver;
 
 const StartRunBodySchema = z.object({
   workflowName: z.string().min(1),
@@ -65,18 +67,18 @@ const ReasonBodySchema = z.object({
 export interface RunsRoutesDeps {
   apiPool: pg.Pool;
   wakeupBus: WakeupBus;
-  resolvePrincipal: ApiAuthResolver;
+  resolvePrincipal: PrincipalResolver;
 }
 
 export function registerRunsRoutes(app: FastifyInstance, deps: RunsRoutesDeps): void {
   const requirePrincipal = (
     req: Parameters<typeof enforcePrincipal>[1],
     reply: Parameters<typeof enforcePrincipal>[2],
-    roles?: string[],
+    roles?: readonly TenantRole[],
   ) => enforcePrincipal(deps.resolvePrincipal, req, reply, roles);
 
   app.get("/v1/runs", async (req, reply) => {
-    const principal = await requirePrincipal(req, reply, ["viewer", "operator", "finance_approver", "tenant_admin"]);
+    const principal = await requirePrincipal(req, reply, ALL_READ_ROLES);
     if (!principal) return;
     const parsed = ListRunsQuerySchema.safeParse(req.query);
     if (!parsed.success) {
@@ -95,7 +97,7 @@ export function registerRunsRoutes(app: FastifyInstance, deps: RunsRoutesDeps): 
   });
 
   app.post("/v1/runs", async (req, reply) => {
-    const principal = await requirePrincipal(req, reply, ["operator", "tenant_admin"]);
+    const principal = await requirePrincipal(req, reply, OPERATOR_ROLES);
     if (!principal) return;
     const parsed = StartRunBodySchema.safeParse(req.body);
     if (!parsed.success) {
@@ -104,11 +106,9 @@ export function registerRunsRoutes(app: FastifyInstance, deps: RunsRoutesDeps): 
 
     const body = parsed.data;
     const workflowId = body.workflowId ?? randomUUID();
-    const encodedInput = EncodedPayloadSchema.safeParse(body.input).success
-      ? body.input
-      : defaultPayloadCodec.encode(body.input);
+    const encodedInput = coerceEncodedPayload(body.input);
 
-    const res = await withLinkedSpan(
+    const row = await withLinkedSpan(
       getTracer("chronograph-control-plane"),
       "chronograph.run.start",
       {
@@ -120,22 +120,39 @@ export function registerRunsRoutes(app: FastifyInstance, deps: RunsRoutesDeps): 
       },
       async () => {
         const effectiveTrace = body.traceContext ?? injectTraceContext();
-        return deps.apiPool.query<{ run_id: string; outcome: string }>(
-          "SELECT run_id, outcome FROM chronograph.start_run_v1($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb)",
-          [
-            principal.tenantId,
-            body.namespace,
-            body.workflowName,
-            workflowId,
-            body.queueName,
-            body.idempotencyKey ?? null,
-            JSON.stringify(encodedInput),
-            effectiveTrace ? JSON.stringify(effectiveTrace) : null,
-          ],
-        );
+        let lastRow: { run_id: string | null; outcome: string } = {
+          run_id: null,
+          outcome: "RETRYABLE_CONFLICT",
+        };
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const res = await deps.apiPool.query<{ run_id: string | null; outcome: string }>(
+            "SELECT run_id, outcome FROM chronograph.start_run_v1($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb)",
+            [
+              principal.tenantId,
+              body.namespace,
+              body.workflowName,
+              workflowId,
+              body.queueName,
+              body.idempotencyKey ?? null,
+              JSON.stringify(encodedInput),
+              effectiveTrace ? JSON.stringify(effectiveTrace) : null,
+            ],
+          );
+          lastRow = res.rows[0]!;
+          if (lastRow.outcome !== "RETRYABLE_CONFLICT") break;
+          await new Promise((r) => setTimeout(r, 15 * (attempt + 1)));
+        }
+        return lastRow;
       },
     );
-    const row = res.rows[0]!;
+
+    if (row.outcome === "RETRYABLE_CONFLICT") {
+      reply.header("retry-after", "1");
+      return reply.code(503).send({
+        error: "Concurrent start visibility conflict; retry request",
+        outcome: row.outcome,
+      });
+    }
 
     if (row.outcome === "ACTIVE_CONFLICT") {
       return reply.code(409).send({
@@ -145,16 +162,18 @@ export function registerRunsRoutes(app: FastifyInstance, deps: RunsRoutesDeps): 
       });
     }
 
-    if (row.outcome === "CREATED") {
+    if (row.outcome === "CREATED" && row.run_id) {
       deps.wakeupBus.publish([
         {
           tenantId: principal.tenantId,
           queueName: body.queueName,
           queueMode: "live",
           taskType: "WORKFLOW_TURN",
+          runId: row.run_id,
         },
       ]);
       deps.wakeupBus.publishRunEvent(row.run_id, 1);
+      deps.wakeupBus.publishTenantRunUpdate(principal.tenantId, row.run_id);
       return reply.code(201).send({ runId: row.run_id, outcome: row.outcome });
     }
 
@@ -162,9 +181,9 @@ export function registerRunsRoutes(app: FastifyInstance, deps: RunsRoutesDeps): 
   });
 
   app.get<{ Params: { id: string } }>("/v1/runs/:id", async (req, reply) => {
-    const principal = await requirePrincipal(req, reply, ["viewer", "operator", "finance_approver", "tenant_admin"]);
+    const principal = await requirePrincipal(req, reply, ALL_READ_ROLES);
     if (!principal) return;
-    if (!UUID_REGEX.test(req.params.id)) {
+    if (!isUuid(req.params.id)) {
       return reply.code(400).send({ error: "Invalid run ID format" });
     }
 
@@ -180,9 +199,9 @@ export function registerRunsRoutes(app: FastifyInstance, deps: RunsRoutesDeps): 
   app.get<{ Params: { id: string }; Querystring: { afterSeq?: string } }>(
     "/v1/runs/:id/events",
     async (req, reply) => {
-      const principal = await requirePrincipal(req, reply, ["viewer", "operator", "finance_approver", "tenant_admin"]);
+      const principal = await requirePrincipal(req, reply, ALL_READ_ROLES);
       if (!principal) return;
-      if (!UUID_REGEX.test(req.params.id)) {
+      if (!isUuid(req.params.id)) {
         return reply.code(400).send({ error: "Invalid run ID format" });
       }
       const afterSeq = req.query.afterSeq !== undefined ? Number(req.query.afterSeq) : undefined;
@@ -204,7 +223,7 @@ export function registerRunsRoutes(app: FastifyInstance, deps: RunsRoutesDeps): 
   );
 
   app.post<{ Params: { id: string } }>("/v1/runs/:id/signals", async (req, reply) => {
-    const principal = await requirePrincipal(req, reply, ["operator", "tenant_admin"]);
+    const principal = await requirePrincipal(req, reply, OPERATOR_ROLES);
     if (!principal) return;
     const parsed = SignalRunBodySchema.safeParse(req.body);
     if (!parsed.success) {
@@ -215,36 +234,51 @@ export function registerRunsRoutes(app: FastifyInstance, deps: RunsRoutesDeps): 
     let targetWorkflowId = req.params.id;
     let targetNamespace = body.namespace;
     let targetQueueName: string | null = null;
+    let targetRunId: string | null = null;
 
-    if (UUID_REGEX.test(req.params.id)) {
+    if (isUuid(req.params.id)) {
       const run = await withTenantTx(deps.apiPool, principal.tenantId, (c) =>
         getWorkflowRun(c, req.params.id),
       );
-      if (run) {
-        targetWorkflowId = run.workflowId;
-        targetNamespace = run.namespace;
-        targetQueueName = run.queueName;
+      if (!run) {
+        return reply.code(404).send({ error: "Run not found" });
       }
+      targetWorkflowId = run.workflowId;
+      targetNamespace = run.namespace;
+      targetQueueName = run.queueName;
+      targetRunId = run.id;
     }
 
-    const encodedPayload = EncodedPayloadSchema.safeParse(body.payload).success
-      ? body.payload
-      : defaultPayloadCodec.encode(body.payload);
-
+    const encodedPayload = coerceEncodedPayload(body.payload);
     const idemKey = body.idempotencyKey ?? randomUUID();
-    const res = await deps.apiPool.query<{ signal_id: string; duplicated: boolean }>(
-      "SELECT signal_id::text, duplicated FROM chronograph.signal_run_v1($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb)",
-      [
-        principal.tenantId,
-        targetNamespace,
-        targetWorkflowId,
-        body.signalName,
-        idemKey,
-        JSON.stringify(encodedPayload),
-        body.traceContext ? JSON.stringify(body.traceContext) : null,
-      ],
+
+    const row = await withLinkedSpan(
+      getTracer("chronograph-control-plane"),
+      "chronograph.run.signal",
+      {
+        links: [body.traceContext ?? null],
+        attributes: {
+          "chronograph.workflow_id": targetWorkflowId,
+          "chronograph.signal_name": body.signalName,
+        },
+      },
+      async () => {
+        const effectiveTrace = body.traceContext ?? injectTraceContext();
+        const res = await deps.apiPool.query<{ signal_id: string; duplicated: boolean }>(
+          "SELECT signal_id::text, duplicated FROM chronograph.signal_run_v1($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb)",
+          [
+            principal.tenantId,
+            targetNamespace,
+            targetWorkflowId,
+            body.signalName,
+            idemKey,
+            JSON.stringify(encodedPayload),
+            effectiveTrace ? JSON.stringify(effectiveTrace) : null,
+          ],
+        );
+        return res.rows[0]!;
+      },
     );
-    const row = res.rows[0]!;
 
     if (!row.duplicated && targetQueueName) {
       deps.wakeupBus.publish([
@@ -253,8 +287,13 @@ export function registerRunsRoutes(app: FastifyInstance, deps: RunsRoutesDeps): 
           queueName: targetQueueName,
           queueMode: "live",
           taskType: "WORKFLOW_TURN",
+          ...(targetRunId !== null ? { runId: targetRunId } : {}),
         },
       ]);
+      if (targetRunId) {
+        deps.wakeupBus.publishRunEvent(targetRunId, 0);
+        deps.wakeupBus.publishTenantRunUpdate(principal.tenantId, targetRunId);
+      }
     }
 
     return reply.code(202).send({
@@ -264,9 +303,9 @@ export function registerRunsRoutes(app: FastifyInstance, deps: RunsRoutesDeps): 
   });
 
   app.post<{ Params: { id: string } }>("/v1/runs/:id/cancel", async (req, reply) => {
-    const principal = await requirePrincipal(req, reply, ["operator", "tenant_admin"]);
+    const principal = await requirePrincipal(req, reply, OPERATOR_ROLES);
     if (!principal) return;
-    if (!UUID_REGEX.test(req.params.id)) {
+    if (!isUuid(req.params.id)) {
       return reply.code(400).send({ error: "Invalid run ID format" });
     }
     const parsed = ReasonBodySchema.safeParse(req.body ?? {});
@@ -279,6 +318,7 @@ export function registerRunsRoutes(app: FastifyInstance, deps: RunsRoutesDeps): 
         runId: req.params.id,
         actorId: principal.actorId,
         reason: parsed.data.reason,
+        traceContext: injectTraceContext(),
       }),
     );
     if (res.status === null) {
@@ -288,13 +328,14 @@ export function registerRunsRoutes(app: FastifyInstance, deps: RunsRoutesDeps): 
       return reply.code(409).send({ error: `Run is already terminal (${res.status})`, status: res.status });
     }
     deps.wakeupBus.publishRunEvent(req.params.id, 0);
+    deps.wakeupBus.publishTenantRunUpdate(principal.tenantId, req.params.id);
     return { canceled: true, status: res.status };
   });
 
   app.post<{ Params: { id: string } }>("/v1/runs/:id/unquarantine", async (req, reply) => {
-    const principal = await requirePrincipal(req, reply, ["operator", "tenant_admin"]);
+    const principal = await requirePrincipal(req, reply, OPERATOR_ROLES);
     if (!principal) return;
-    if (!UUID_REGEX.test(req.params.id)) {
+    if (!isUuid(req.params.id)) {
       return reply.code(400).send({ error: "Invalid run ID format" });
     }
     const parsed = ReasonBodySchema.safeParse(req.body ?? {});
@@ -307,6 +348,7 @@ export function registerRunsRoutes(app: FastifyInstance, deps: RunsRoutesDeps): 
         runId: req.params.id,
         actorId: principal.actorId,
         reason: parsed.data.reason,
+        traceContext: injectTraceContext(),
       }),
     );
     if (!res.unquarantined) {
@@ -317,12 +359,14 @@ export function registerRunsRoutes(app: FastifyInstance, deps: RunsRoutesDeps): 
         {
           tenantId: res.tenantId,
           queueName: res.queueName,
-          queueMode: "live",
+          queueMode: res.queueMode ?? "live",
           taskType: "WORKFLOW_TURN",
+          runId: req.params.id,
         },
       ]);
     }
     deps.wakeupBus.publishRunEvent(req.params.id, 0);
+    deps.wakeupBus.publishTenantRunUpdate(principal.tenantId, req.params.id);
     return { unquarantined: true };
   });
 }

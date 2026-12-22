@@ -5,6 +5,7 @@ import {
   ChronographError,
   defaultPayloadCodec,
   NonDeterminismError,
+  NonRetryableError,
   SignalTimeoutError,
   type PayloadCodec,
   type QuarantineDiff,
@@ -20,6 +21,7 @@ import {
   type ActivityDescriptor,
   type ApprovalResult,
   type DurationInput,
+  type StandardSchemaLike,
   type WaitForApprovalOptions,
   type WaitForSignalOptions,
   type WorkflowContext,
@@ -195,6 +197,7 @@ export async function replayWorkflowTurn(opts: ReplayTurnOptions): Promise<Repla
     signalName: string;
     commandId: string;
     deferred: Deferred;
+    schema?: StandardSchemaLike;
     timeoutCommandId?: string;
   }> = [];
   const consumedSignalSeqs = new Set<number>();
@@ -218,7 +221,14 @@ export async function replayWorkflowTurn(opts: ReplayTurnOptions): Promise<Repla
   let inLivePhase = false;
   let hasRaceResolution = false;
   let quarantineDiff: QuarantineDiff | null = null;
-  let ticks = 0;
+  let turnCommandOps = 0;
+
+  function guardCommandBudget(): void {
+    turnCommandOps += 1;
+    if (turnCommandOps > maxTicks) {
+      throw new NonRetryableError(`Workflow turn exceeded microtask tick guard (${maxTicks})`);
+    }
+  }
 
   function recordDivergence(seq: number, commandId: string, expected: string, actual: string, originalBuildId: string | null): never {
     quarantineDiff = {
@@ -232,19 +242,54 @@ export async function replayWorkflowTurn(opts: ReplayTurnOptions): Promise<Repla
     throw new NonDeterminismError({ seq, commandId, expected, actual });
   }
 
-  function deliverSignalsUpTo(watermark: number): void {
-    for (const waiter of [...signalWaiters]) {
-      if (waiter.deferred.settled) continue;
-      const match = terminalEvents.find(
-        (ev) =>
-          ev.seq <= watermark &&
-          ev.eventType === "SIGNAL_RECEIVED" &&
-          ev.payload.signalName === waiter.signalName &&
-          !consumedSignalSeqs.has(ev.seq),
+  function resolveSignalWaiter(
+    waiter: (typeof signalWaiters)[number],
+    decodedPayload: unknown,
+  ): void {
+    if (!waiter.schema) {
+      waiter.deferred.resolve(decodedPayload);
+      return;
+    }
+    const validation = waiter.schema["~standard"].validate(decodedPayload);
+    const finalize = (
+      res:
+        | { readonly value: unknown; readonly issues?: undefined }
+        | { readonly issues: ReadonlyArray<{ readonly message: string }> },
+    ) => {
+      if (res.issues) {
+        const msg = res.issues.map((i) => i.message).join("; ");
+        waiter.deferred.reject(
+          new NonRetryableError(`Signal "${waiter.signalName}" payload validation failed: ${msg}`),
+        );
+      } else {
+        waiter.deferred.resolve(res.value);
+      }
+    };
+    if (validation && typeof (validation as Promise<unknown>).then === "function") {
+      void (validation as Promise<Parameters<typeof finalize>[0]>).then(finalize, (err) =>
+        waiter.deferred.reject(err),
       );
-      if (match && match.eventType === "SIGNAL_RECEIVED") {
-        consumedSignalSeqs.add(match.seq);
-        waiter.deferred.resolve(codec.decode(match.payload.payload));
+    } else {
+      finalize(validation as Parameters<typeof finalize>[0]);
+    }
+  }
+
+  /**
+   * Delivers the single lowest-seq unsettled terminal event (including SIGNAL_RECEIVED)
+   * at or below `watermark`. Processing one event per microtask flush in strict ascending
+   * `event.seq` order guarantees `ctx.race` always selects the lowest terminal `event.seq`.
+   */
+  function deliverNextTerminalEventUpTo(watermark: number): boolean {
+    for (const ev of terminalEvents) {
+      if (ev.seq > watermark) break;
+      if (ev.eventType === "SIGNAL_RECEIVED") {
+        if (consumedSignalSeqs.has(ev.seq)) continue;
+        const waiter = signalWaiters.find(
+          (w) => !w.deferred.settled && w.signalName === ev.payload.signalName,
+        );
+        if (!waiter) continue;
+        consumedSignalSeqs.add(ev.seq);
+        resolveSignalWaiter(waiter, codec.decode(ev.payload.payload));
         if (waiter.timeoutCommandId) {
           const openTimer = openScheduledByCommandId.get(waiter.timeoutCommandId);
           if (openTimer && inLivePhase) {
@@ -258,15 +303,10 @@ export async function replayWorkflowTurn(opts: ReplayTurnOptions): Promise<Repla
             openScheduledByCommandId.delete(waiter.timeoutCommandId);
           }
         }
+        return true;
       }
-    }
-  }
 
-  function deliverTerminalEventsUpTo(watermark: number): void {
-    deliverSignalsUpTo(watermark);
-    for (const ev of terminalEvents) {
-      if (ev.seq > watermark || settledTerminalSeqs.has(ev.seq)) continue;
-      if (ev.eventType === "SIGNAL_RECEIVED") continue;
+      if (settledTerminalSeqs.has(ev.seq)) continue;
       const cmdId = ev.commandId;
       if (!cmdId) continue;
       const deferred = pendingByCommandId.get(cmdId);
@@ -307,7 +347,9 @@ export async function replayWorkflowTurn(opts: ReplayTurnOptions): Promise<Repla
           deferred.reject(new ApprovalExpiredError(ev.payload.approvalKey));
           break;
       }
+      return true;
     }
+    return false;
   }
 
   function buildContext(scope: CommandIdScope): WorkflowContext {
@@ -340,11 +382,11 @@ export async function replayWorkflowTurn(opts: ReplayTurnOptions): Promise<Repla
           });
           const d = createDeferred<TOutput>();
           pendingByCommandId.set(commandId, d as Deferred);
-          deliverTerminalEventsUpTo(currentWatermark);
           return d.promise;
         }
 
         const encodedInput = codec.encode(input);
+        guardCommandBudget();
         const queueOverride = callOpts?.queue ?? def.queue;
         bufferedCommands.push({
           type: "SCHEDULE_ACTIVITY",
@@ -384,10 +426,10 @@ export async function replayWorkflowTurn(opts: ReplayTurnOptions): Promise<Repla
           });
           const d = createDeferred<void>();
           pendingByCommandId.set(commandId, d as Deferred);
-          deliverTerminalEventsUpTo(currentWatermark);
           return d.promise;
         }
 
+        guardCommandBudget();
         const durationMs = parseDurationMs(duration);
         const fireAt = new Date(nowFn().getTime() + durationMs).toISOString();
         bufferedCommands.push({
@@ -404,8 +446,17 @@ export async function replayWorkflowTurn(opts: ReplayTurnOptions): Promise<Repla
 
       waitForSignal<TPayload = unknown>(
         signalName: string,
-        waitOpts?: WaitForSignalOptions,
+        schemaOrOpts?: StandardSchemaLike<TPayload> | WaitForSignalOptions,
+        maybeOpts?: WaitForSignalOptions,
       ): Promise<TPayload> {
+        const isSchema =
+          schemaOrOpts !== undefined &&
+          typeof schemaOrOpts === "object" &&
+          schemaOrOpts !== null &&
+          "~standard" in schemaOrOpts;
+        const schema = isSchema ? (schemaOrOpts as StandardSchemaLike<TPayload>) : undefined;
+        const waitOpts = isSchema ? maybeOpts : (schemaOrOpts as WaitForSignalOptions | undefined);
+
         const commandId = scope.next("sig", signalName);
         const d = createDeferred<TPayload>();
 
@@ -446,9 +497,9 @@ export async function replayWorkflowTurn(opts: ReplayTurnOptions): Promise<Repla
           signalName,
           commandId,
           deferred: d as Deferred,
+          ...(schema !== undefined ? { schema: schema as StandardSchemaLike } : {}),
           ...(timeoutCommandId !== undefined ? { timeoutCommandId } : {}),
         });
-        deliverTerminalEventsUpTo(currentWatermark);
         return d.promise;
       },
 
@@ -471,7 +522,6 @@ export async function replayWorkflowTurn(opts: ReplayTurnOptions): Promise<Repla
           }
           const d = createDeferred<ApprovalResult>();
           pendingByCommandId.set(commandId, d as Deferred);
-          deliverTerminalEventsUpTo(currentWatermark);
           return d.promise;
         }
 
@@ -502,6 +552,7 @@ export async function replayWorkflowTurn(opts: ReplayTurnOptions): Promise<Repla
           }
           return new Date(expected.payload.epochMs);
         }
+        guardCommandBudget();
         const now = nowFn();
         bufferedCommands.push({
           type: "RECORD_CLOCK",
@@ -521,6 +572,7 @@ export async function replayWorkflowTurn(opts: ReplayTurnOptions): Promise<Repla
           }
           return expected.payload.uuid;
         }
+        guardCommandBudget();
         const uuid = uuidFn();
         bufferedCommands.push({
           type: "RECORD_UUID",
@@ -678,21 +730,39 @@ export async function replayWorkflowTurn(opts: ReplayTurnOptions): Promise<Repla
   void runPromise;
 
   const drainToQuiescence = async (): Promise<void> => {
+    let batchTicks = 0;
     let prevPending = -1;
     let prevCommands = -1;
-    for (let i = 0; i < 64; i++) {
-      ticks += 1;
-      if (ticks > maxTicks) {
-        throw new Error(`Workflow turn exceeded microtask tick guard (${maxTicks})`);
+    let prevWaiters = -1;
+    let idleTicks = 0;
+    while (true) {
+      batchTicks += 1;
+      if (batchTicks > maxTicks) {
+        throw new NonRetryableError(`Workflow turn exceeded microtask tick guard (${maxTicks})`);
       }
       await flushMicrotasks();
-      deliverTerminalEventsUpTo(currentWatermark);
       if (finished || quarantineDiff) return;
-      if (pendingByCommandId.size === prevPending && bufferedCommands.length === prevCommands) {
-        return;
+      const delivered = deliverNextTerminalEventUpTo(currentWatermark);
+      if (delivered) {
+        idleTicks = 0;
+        prevPending = pendingByCommandId.size;
+        prevCommands = bufferedCommands.length;
+        prevWaiters = signalWaiters.length;
+        continue;
       }
-      prevPending = pendingByCommandId.size;
-      prevCommands = bufferedCommands.length;
+      if (
+        pendingByCommandId.size === prevPending &&
+        bufferedCommands.length === prevCommands &&
+        signalWaiters.length === prevWaiters
+      ) {
+        idleTicks += 1;
+        if (idleTicks >= 2) return;
+      } else {
+        idleTicks = 0;
+        prevPending = pendingByCommandId.size;
+        prevCommands = bufferedCommands.length;
+        prevWaiters = signalWaiters.length;
+      }
     }
   };
 
@@ -701,7 +771,6 @@ export async function replayWorkflowTurn(opts: ReplayTurnOptions): Promise<Repla
     for (let i = 0; i < batchWatermarks.length; i++) {
       currentWatermark = batchWatermarks[i]!;
       inLivePhase = i === batchWatermarks.length - 1;
-      deliverTerminalEventsUpTo(currentWatermark);
       await drainToQuiescence();
       if (quarantineDiff) {
         return { kind: "QUARANTINE", diff: quarantineDiff };

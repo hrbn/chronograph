@@ -2,9 +2,14 @@ import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import type pg from "pg";
 import { z } from "zod";
-import { lookupTenantWebhook } from "@chronograph/db";
-import { defaultPayloadCodec, EncodedPayloadSchema } from "@chronograph/protocol";
-import type { ChronographMetrics } from "@chronograph/protocol/telemetry";
+import { lookupTenantWebhook, withTenantTx } from "@chronograph/db";
+import { coerceEncodedPayload } from "@chronograph/protocol";
+import {
+  getTracer,
+  injectTraceContext,
+  withLinkedSpan,
+  type ChronographMetrics,
+} from "@chronograph/protocol/telemetry";
 import type { RedisCoordinator } from "../services/redis.js";
 import type { WakeupBus } from "../services/wakeup.js";
 
@@ -124,50 +129,66 @@ export function registerWebhookRoutes(app: FastifyInstance, deps: WebhookRoutesD
         parsedBody.data.idempotencyKey ??
         createHash("sha256").update(`${tsHeader}.${rawBody}`).digest("hex");
 
-      const encodedPayload = EncodedPayloadSchema.safeParse(payload).success
-        ? payload
-        : defaultPayloadCodec.encode(payload);
+      const encodedPayload = coerceEncodedPayload(payload);
 
-      const sigRes = await deps.apiPool.query<{ signal_id: string; duplicated: boolean }>(
-        "SELECT signal_id::text, duplicated FROM chronograph.signal_run_v1($1, $2, $3, $4, $5, $6::jsonb, NULL)",
-        [
-          tenant.tenantId,
-          namespace,
-          req.params.workflowId,
-          signalName,
-          idempotencyKey,
-          JSON.stringify(encodedPayload),
-        ],
+      const { signalId, duplicated, targetRun } = await withLinkedSpan(
+        getTracer("chronograph-control-plane"),
+        "chronograph.webhook.signal",
+        {
+          attributes: {
+            "chronograph.tenant_id": tenant.tenantId,
+            "chronograph.workflow_id": req.params.workflowId,
+            "chronograph.signal_name": signalName,
+          },
+        },
+        async () => {
+          const traceCtx = injectTraceContext();
+          const sigRes = await deps.apiPool.query<{ signal_id: string; duplicated: boolean }>(
+            "SELECT signal_id::text, duplicated FROM chronograph.signal_run_v1($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb)",
+            [
+              tenant.tenantId,
+              namespace,
+              req.params.workflowId,
+              signalName,
+              idempotencyKey,
+              JSON.stringify(encodedPayload),
+              traceCtx ? JSON.stringify(traceCtx) : null,
+            ],
+          );
+          const row = sigRes.rows[0]!;
+          let runInfo: { id: string; queue_name: string } | undefined;
+          if (!row.duplicated) {
+            runInfo = await withTenantTx(deps.apiPool, tenant.tenantId, async (c) => {
+              const queueRes = await c.query<{ id: string; queue_name: string }>(
+                `SELECT id, queue_name FROM chronograph.workflow_runs
+                 WHERE tenant_id = $1 AND namespace = $2 AND workflow_id = $3
+                   AND status IN ('RUNNING', 'SUSPENDED') AND is_shadow = false
+                 LIMIT 1`,
+                [tenant.tenantId, namespace, req.params.workflowId],
+              );
+              return queueRes.rows[0];
+            });
+          }
+          return { signalId: row.signal_id, duplicated: row.duplicated, targetRun: runInfo };
+        },
       );
-      const row = sigRes.rows[0]!;
 
-      // Best-effort wakeup for default & payments queues; signal sweeper guarantees delivery for any queue
-      if (!row.duplicated) {
-        const queueRes = await deps.apiPool
-          .query<{ queue_name: string }>(
-            `SELECT queue_name FROM chronograph.workflow_runs
-             WHERE tenant_id = $1 AND namespace = $2 AND workflow_id = $3
-               AND status IN ('RUNNING', 'SUSPENDED') AND is_shadow = false
-             LIMIT 1`,
-            [tenant.tenantId, namespace, req.params.workflowId],
-          )
-          .catch(() => ({ rows: [] as Array<{ queue_name: string }> }));
-        const queueName = queueRes.rows[0]?.queue_name;
-        if (queueName) {
-          deps.wakeupBus.publish([
-            {
-              tenantId: tenant.tenantId,
-              queueName,
-              queueMode: "live",
-              taskType: "WORKFLOW_TURN",
-            },
-          ]);
-        }
+      if (!duplicated && targetRun) {
+        deps.wakeupBus.publish([
+          {
+            tenantId: tenant.tenantId,
+            queueName: targetRun.queue_name,
+            queueMode: "live",
+            taskType: "WORKFLOW_TURN",
+            runId: targetRun.id,
+          },
+        ]);
+        deps.wakeupBus.publishRunEvent(targetRun.id, 0);
       }
 
       return reply.code(202).send({
-        signalId: row.signal_id,
-        duplicated: row.duplicated,
+        signalId,
+        duplicated,
       });
     });
   });

@@ -16,6 +16,7 @@ import {
   completeWorkflowTurn,
   createPgPool,
   listRunEvents,
+  resolveApprovalDecision,
   runMigrations,
   withTenantTx,
 } from "@chronograph/db";
@@ -185,6 +186,7 @@ describe("Negative Security Suite: Tenant RLS, Ed25519 Queue/Mode Scoping, CSRF 
   let adminPool: pg.Pool;
   let apiPool: pg.Pool;
   let app: FastifyInstance;
+  let jwtIssuer: Awaited<ReturnType<typeof buildControlPlaneServer>>["jwtIssuer"];
   let baseUrl: string;
 
   const SESSION_SECRET = "security-suite-session-secret-0123456789";
@@ -306,6 +308,7 @@ describe("Negative Security Suite: Tenant RLS, Ed25519 Queue/Mode Scoping, CSRF 
       apiPool,
     });
     app = built.app;
+    jwtIssuer = built.jwtIssuer;
     baseUrl = await app.listen({ port: 0, host: "127.0.0.1" });
   }, 120_000);
 
@@ -728,5 +731,217 @@ describe("Negative Security Suite: Tenant RLS, Ed25519 Queue/Mode Scoping, CSRF 
 
     const events = await withTenantTx(apiPool, tenantA, (c) => listRunEvents(c, runId));
     expect(events.some((e) => e.eventType === "APPROVAL_RESOLVED")).toBe(true);
+  });
+
+  it("enforces worker RPC queue/mode scope on /events, cross-tenant fork/signal/decide denial, logout CSRF, tenants table revoke, signCount rollback & atomic SIGN_COUNT_CONFLICT, and non-passkey approvals", async () => {
+    // 1. chronograph_api must NOT have direct SELECT on chronograph.tenants
+    await expect(apiPool.query("SELECT webhook_secret FROM chronograph.tenants")).rejects.toThrow(
+      /permission denied/i,
+    );
+
+    // 2. POST /v1/auth/logout enforces CSRF Origin/Sec-Fetch-Site
+    const badLogout = await app.inject({
+      method: "POST",
+      url: "/v1/auth/logout",
+      headers: { cookie: cookieApproverA, origin: "https://evil.example" },
+    });
+    expect(badLogout.statusCode).toBe(403);
+
+    // 3. Create a run in tenantA on queue q-scope
+    const startRes = await adminPool.query<{ run_id: string }>(
+      "SELECT run_id FROM chronograph.start_run_v1($1, 'default', 'vendor-payout', 'wf-sec-extra', 'q-scope', 'idem-sec-extra', $2::jsonb, NULL)",
+      [tenantA, JSON.stringify(defaultPayloadCodec.encode({ ok: true }))],
+    );
+    const runId = startRes.rows[0]!.run_id;
+
+    // Cross-tenant POST /fork and POST /signals denied (404 under RLS)
+    const crossFork = await app.inject({
+      method: "POST",
+      url: `/v1/runs/${runId}/fork`,
+      headers: { cookie: cookieAdminB, origin: ORIGIN, "sec-fetch-site": "same-origin" },
+      payload: { forkedFromSeq: 1 },
+    });
+    expect(crossFork.statusCode).toBe(404);
+
+    const crossSignal = await app.inject({
+      method: "POST",
+      url: `/v1/runs/${runId}/signals`,
+      headers: { cookie: cookieAdminB, origin: ORIGIN, "sec-fetch-site": "same-origin" },
+      payload: { signalName: "poke", payload: { hijack: true } },
+    });
+    expect(crossSignal.statusCode).toBe(404);
+
+    // 4. Worker token scoped to a DIFFERENT queue (or shadow mode) is rejected with 403 on GET /v1/worker/runs/:id/events
+    const wrongQueueTok = await jwtIssuer.signWorkerToken({
+      sub: "worker-other-queue",
+      tenantId: tenantA,
+      namespace: "default",
+      queues: ["other-queue"],
+      queueMode: "live",
+      workerBuildId: "v1",
+    });
+    const wrongQueueEvents = await app.inject({
+      method: "GET",
+      url: `/v1/worker/runs/${runId}/events`,
+      headers: { authorization: `Bearer ${wrongQueueTok.accessToken}` },
+    });
+    expect(wrongQueueEvents.statusCode).toBe(403);
+
+    const shadowTok = await jwtIssuer.signWorkerToken({
+      sub: "worker-shadow-peek",
+      tenantId: tenantA,
+      namespace: "default",
+      queues: ["q-scope"],
+      queueMode: "shadow",
+      workerBuildId: "v1",
+    });
+    const shadowReadLive = await app.inject({
+      method: "GET",
+      url: `/v1/worker/runs/${runId}/events`,
+      headers: { authorization: `Bearer ${shadowTok.accessToken}` },
+    });
+    expect(shadowReadLive.statusCode).toBe(403);
+
+    // 5. Create two approvals: one non-passkey, one passkey-required for signCount rollback & atomic SIGN_COUNT_CONFLICT
+    const [turn] = await withTenantTx(apiPool, tenantA, (c) =>
+      claimTaskBatch(c, {
+        tenantId: tenantA,
+        namespace: "default",
+        queueName: "q-scope",
+        queueMode: "live",
+        taskType: "WORKFLOW_TURN",
+        limit: 1,
+        leaseDurationMs: 10_000,
+        workerId: "w-sec",
+      }),
+    );
+    await withTenantTx(apiPool, tenantA, (c) =>
+      completeWorkflowTurn(c, turn!.id, {
+        taskType: "WORKFLOW_TURN",
+        fenceToken: turn!.fenceToken,
+        expectedLastSeq: turn!.lastSeq,
+        workerBuildId: "v1",
+        outcome: "SUSPEND",
+        hasRaceResolution: false,
+        commands: [
+          {
+            type: "REQUEST_APPROVAL",
+            commandId: "root/appr:0:no-pk",
+            approvalKey: "no-pk",
+            requiredRole: "finance_approver",
+            requirePasskey: false,
+            payload: { amountCents: 1_000 },
+            expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+          },
+          {
+            type: "REQUEST_APPROVAL",
+            commandId: "root/appr:1:rollback-test",
+            approvalKey: "rollback-test",
+            requiredRole: "finance_approver",
+            requirePasskey: true,
+            payload: { amountCents: 500_000 },
+            expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+          },
+        ],
+      }),
+    );
+
+    const apprs = (
+      await adminPool.query<{ id: string; command_id: string }>(
+        "SELECT id, command_id FROM chronograph.approval_requests WHERE run_id = $1 ORDER BY scheduled_seq ASC",
+        [runId],
+      )
+    ).rows;
+    const noPkApprovalId = apprs[0]!.id;
+    const rollbackApprovalId = apprs[1]!.id;
+
+    // Cross-tenant POST /approvals/:id/decide denied (404 under RLS)
+    const crossDecide = await app.inject({
+      method: "POST",
+      url: `/v1/approvals/${noPkApprovalId}/decide`,
+      headers: { cookie: cookieAdminB, origin: ORIGIN, "sec-fetch-site": "same-origin" },
+      payload: { decision: "APPROVED" },
+    });
+    expect(crossDecide.statusCode).toBe(404);
+
+    // Non-passkey approval succeeds WITHOUT challengeId!
+    const noPkOk = await app.inject({
+      method: "POST",
+      url: `/v1/approvals/${noPkApprovalId}/decide`,
+      headers: { cookie: cookieApproverA, origin: ORIGIN, "sec-fetch-site": "same-origin" },
+      payload: { decision: "APPROVED", reason: "Low-value fast approval" },
+    });
+    expect(noPkOk.statusCode).toBe(200);
+
+    // Register a hardware authenticator with initial signCount = 5 and test rollback (signCount = 3 -> 401)
+    const hwKey = new SoftwarePasskeyAuthenticator(5);
+    const hwRegOpts = (
+      await app.inject({
+        method: "POST",
+        url: "/v1/auth/webauthn/register/options",
+        headers: { cookie: cookieApproverA, origin: ORIGIN, "sec-fetch-site": "same-origin" },
+        payload: {},
+      })
+    ).json<{ challengeId: string; options: { challenge: string } }>();
+    const hwRegVerify = await app.inject({
+      method: "POST",
+      url: "/v1/auth/webauthn/register/verify",
+      headers: { cookie: cookieApproverA, origin: ORIGIN, "sec-fetch-site": "same-origin" },
+      payload: {
+        challengeId: hwRegOpts.challengeId,
+        response: hwKey.createRegistrationResponse({
+          challenge: hwRegOpts.options.challenge,
+          rpId: RP_ID,
+          origin: ORIGIN,
+        }),
+      },
+    });
+    expect(hwRegVerify.statusCode).toBe(201);
+    const hwCredRowId = hwRegVerify.json<{ id: string }>().id;
+
+    const chRb = (
+      await app.inject({
+        method: "POST",
+        url: `/v1/approvals/${rollbackApprovalId}/challenge`,
+        headers: { cookie: cookieApproverA, origin: ORIGIN, "sec-fetch-site": "same-origin" },
+        payload: { decision: "APPROVED" },
+      })
+    ).json<{ challengeId: string; options: { challenge: string } }>();
+    const rollbackAssertion = hwKey.createAssertionResponse({
+      challenge: chRb.options.challenge,
+      rpId: RP_ID,
+      origin: ORIGIN,
+      signCountOverride: 3, // Rollback: 3 <= stored 5!
+    });
+    const rollbackRes = await app.inject({
+      method: "POST",
+      url: `/v1/approvals/${rollbackApprovalId}/decide`,
+      headers: { cookie: cookieApproverA, origin: ORIGIN, "sec-fetch-site": "same-origin" },
+      payload: { decision: "APPROVED", challengeId: chRb.challengeId, assertion: rollbackAssertion },
+    });
+    expect(rollbackRes.statusCode).toBe(401);
+
+    // Atomic SIGN_COUNT_CONFLICT: mismatched expectedSignCount rolls back approval_requests via SAVEPOINT
+    const conflictRes = await withTenantTx(apiPool, tenantA, (c) =>
+      resolveApprovalDecision(c, {
+        approvalId: rollbackApprovalId,
+        actorId: approverUserA,
+        decision: "APPROVED",
+        credentialUpdate: {
+          credentialRowId: hwCredRowId,
+          expectedSignCount: 999, // stale optimistic lock
+          newSignCount: 1000,
+        },
+      }),
+    );
+    expect(conflictRes.ok).toBe(false);
+    expect(conflictRes.conflict).toBe("SIGN_COUNT_CONFLICT");
+
+    // Verify approval_requests.status stayed PENDING (NOT partially committed!)
+    const stillPending = await adminPool.query<{ status: string }>(
+      "SELECT status FROM chronograph.approval_requests WHERE id = $1",
+      [rollbackApprovalId],
+    );
+    expect(stillPending.rows[0]?.status).toBe("PENDING");
   });
 });

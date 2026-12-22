@@ -33,12 +33,12 @@ module "ecs" {
   worker_image                  = var.worker_image
   jaeger_image                  = var.jaeger_image
   rds_address                   = var.rds_host_override != "" ? var.rds_host_override : module.rds.address
-  rds_port                      = module.rds.port
+  rds_port                      = var.rds_host_override != "" ? 5432 : module.rds.port
   rds_db_name                   = module.rds.db_name
   db_api_password               = var.db_api_password
   db_system_password            = var.db_system_password
   redis_address                 = var.redis_host_override != "" ? var.redis_host_override : module.elasticache.address
-  redis_port                    = module.elasticache.port
+  redis_port                    = var.redis_host_override != "" ? 6379 : module.elasticache.port
   cognito_user_pool_id          = module.cognito.user_pool_id
   cognito_client_id             = module.cognito.client_id
   floci_external_endpoint       = var.floci_external_endpoint

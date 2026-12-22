@@ -224,10 +224,11 @@ export async function runB2BloatSoak(opts: {
       totalTransitions += 1;
       windowTransitions += 1;
 
-      // Gentle pacing when exceeding targetTps
-      const elapsedSec = Math.max(0.05, (Date.now() - startMs) / 1000);
-      if (totalTransitions / elapsedSec > targetTps) {
-        await new Promise((r) => setTimeout(r, 8));
+      // Accurate target-TPS pacing so the soak holds steady near targetTps
+      const expectedElapsedMs = (totalTransitions / targetTps) * 1_000;
+      const aheadMs = expectedElapsedMs - (Date.now() - startMs);
+      if (aheadMs > 2) {
+        await new Promise((r) => setTimeout(r, Math.min(aheadMs, 250)));
       }
     }
   };

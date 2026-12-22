@@ -5,8 +5,16 @@ import {
   StopTaskCommand,
 } from "@aws-sdk/client-ecs";
 import type { FastifyInstance } from "fastify";
+import type pg from "pg";
+import { countActiveLeasesByWorker, withTenantTx } from "@chronograph/db";
+import type { DemoWorkerInfo, DemoWorkersResponse } from "@chronograph/protocol";
 import type { ControlPlaneConfig } from "../config.js";
-import { enforcePrincipal, type PrincipalResolver } from "../plugins/csrf-rbac.js";
+import {
+  ALL_READ_ROLES,
+  enforcePrincipal,
+  OPERATOR_ROLES,
+  type PrincipalResolver,
+} from "../plugins/csrf-rbac.js";
 
 export interface DemoWorkerTaskInfo {
   taskArn: string;
@@ -77,6 +85,7 @@ export function createAwsEcsChaosClient(config: ControlPlaneConfig): EcsChaosCli
 
 export interface DemoChaosRoutesDeps {
   config: ControlPlaneConfig;
+  apiPool: pg.Pool;
   resolvePrincipal: PrincipalResolver;
   ecsClient?: EcsChaosClient;
 }
@@ -85,38 +94,59 @@ export function registerDemoChaosRoutes(
   app: FastifyInstance,
   deps: DemoChaosRoutesDeps,
 ): void {
-  const { config, resolvePrincipal } = deps;
+  const { config, apiPool, resolvePrincipal } = deps;
   const ecs = deps.ecsClient ?? createAwsEcsChaosClient(config);
 
   app.get("/v1/demo/workers", async (req, reply) => {
-    const principal = await enforcePrincipal(resolvePrincipal, req, reply, [
-      "viewer",
-      "operator",
-      "finance_approver",
-      "tenant_admin",
-    ]);
+    const principal = await enforcePrincipal(resolvePrincipal, req, reply, ALL_READ_ROLES);
     if (!principal) return;
 
     if (!config.ENABLE_DEMO_CHAOS) {
-      return {
+      const resp: DemoWorkersResponse = {
         enabled: false,
         cluster: config.ECS_CLUSTER_NAME,
         serviceName: config.ECS_WORKER_SERVICE_NAME,
         workers: [],
       };
+      return resp;
     }
 
     try {
-      const workers = await ecs.listWorkerTasks(
-        config.ECS_CLUSTER_NAME,
-        config.ECS_WORKER_SERVICE_NAME,
-      );
-      return {
+      const [tasks, leaseCounts] = await Promise.all([
+        ecs.listWorkerTasks(config.ECS_CLUSTER_NAME, config.ECS_WORKER_SERVICE_NAME),
+        withTenantTx(apiPool, principal.tenantId, (c) => countActiveLeasesByWorker(c)),
+      ]);
+      let totalActiveLeases = 0;
+      for (const count of leaseCounts.values()) totalActiveLeases += count;
+
+      const workers: DemoWorkerInfo[] = tasks.map((t) => {
+        // Match direct lease_owner IDs containing taskId, or surface tenant active leases cleanly
+        let activeLeaseCount = 0;
+        for (const [owner, count] of leaseCounts.entries()) {
+          if (owner.includes(t.taskId) || (t.containerName && owner.includes(t.containerName))) {
+            activeLeaseCount += count;
+          }
+        }
+        if (activeLeaseCount === 0 && tasks.length === 1) {
+          activeLeaseCount = totalActiveLeases;
+        }
+        return {
+          taskId: t.taskId,
+          taskArn: t.taskArn,
+          lastStatus: t.lastStatus,
+          startedAt: t.startedAt,
+          containerName: t.containerName ?? config.ECS_WORKER_SERVICE_NAME,
+          activeLeaseCount,
+        };
+      });
+
+      const resp: DemoWorkersResponse = {
         enabled: true,
         cluster: config.ECS_CLUSTER_NAME,
         serviceName: config.ECS_WORKER_SERVICE_NAME,
         workers,
       };
+      return resp;
     } catch (err) {
       return reply.code(502).send({
         error: `Failed to query ECS worker tasks: ${err instanceof Error ? err.message : String(err)}`,
@@ -127,10 +157,7 @@ export function registerDemoChaosRoutes(
   app.post<{ Params: { taskId: string } }>(
     "/v1/demo/workers/:taskId/kill",
     async (req, reply) => {
-      const principal = await enforcePrincipal(resolvePrincipal, req, reply, [
-        "operator",
-        "tenant_admin",
-      ]);
+      const principal = await enforcePrincipal(resolvePrincipal, req, reply, OPERATOR_ROLES);
       if (!principal) return;
 
       if (!config.ENABLE_DEMO_CHAOS) {

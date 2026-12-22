@@ -1,6 +1,7 @@
 import type pg from "pg";
 import type {
   QuarantineDiff,
+  QueueMode,
   TraceContext,
   WorkflowRunStatus,
   WorkflowRunSummary,
@@ -183,7 +184,7 @@ export async function cancelWorkflowRun(
 export async function unquarantineWorkflowRun(
   client: pg.PoolClient,
   opts: { runId: string; actorId: string; reason: string; traceContext?: TraceContext | null },
-): Promise<{ unquarantined: boolean; queueName?: string; tenantId?: string }> {
+): Promise<{ unquarantined: boolean; queueName?: string; queueMode?: QueueMode; tenantId?: string }> {
   const runRes = await client.query<{
     id: string;
     tenant_id: string;
@@ -224,6 +225,7 @@ export async function unquarantineWorkflowRun(
     [run.id, nextSeq],
   );
 
+  const queueMode: QueueMode = run.is_shadow ? "shadow" : "live";
   await client.query(
     `INSERT INTO chronograph.task_queue (
        tenant_id, namespace, queue_name, queue_mode, task_type,
@@ -234,11 +236,11 @@ export async function unquarantineWorkflowRun(
       run.tenant_id,
       run.namespace,
       run.queue_name,
-      run.is_shadow ? "shadow" : "live",
+      queueMode,
       run.id,
       opts.traceContext ? JSON.stringify(opts.traceContext) : null,
     ],
   );
 
-  return { unquarantined: true, queueName: run.queue_name, tenantId: run.tenant_id };
+  return { unquarantined: true, queueName: run.queue_name, queueMode, tenantId: run.tenant_id };
 }

@@ -150,6 +150,7 @@ resource "aws_ecs_task_definition" "scheduler" {
         { name = "REDIS_URL", value = local.redis_url },
         { name = "SCHEDULER_METRICS_PORT", value = "9091" },
         { name = "LOG_LEVEL", value = "info" },
+        { name = "OTEL_EXPORTER_OTLP_ENDPOINT", value = var.jaeger_otlp_internal_endpoint },
       ]
     }
   ])

@@ -74,8 +74,10 @@ async function main(): Promise<void> {
     await adminPool.query(
       `INSERT INTO chronograph.worker_clients (
          client_id, tenant_id, namespace, secret_hash, allowed_queues, allowed_queue_mode
-       ) VALUES ($1, $2, 'default', $3, ARRAY['bench-http', 'payments', 'default'], 'live')
-       ON CONFLICT (client_id) DO UPDATE SET secret_hash = EXCLUDED.secret_hash`,
+       ) VALUES ($1, $2, 'default', $3, ARRAY['bench-http', 'bench-b3', 'payments', 'default'], 'live')
+       ON CONFLICT (client_id) DO UPDATE
+         SET secret_hash = EXCLUDED.secret_hash,
+             allowed_queues = EXCLUDED.allowed_queues`,
       [BENCH_WORKER_CLIENT_ID, BENCH_TENANT_ID, hashWorkerSecret(BENCH_WORKER_CLIENT_SECRET)],
     );
 
@@ -127,6 +129,9 @@ async function main(): Promise<void> {
           adminPool,
           apiPool,
           tenantId: BENCH_TENANT_ID,
+          controlPlaneUrl,
+          workerClientId: BENCH_WORKER_CLIENT_ID,
+          workerClientSecret: BENCH_WORKER_CLIENT_SECRET,
         });
         saveResult("b3", res);
         break;
