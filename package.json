@@ -16,12 +16,14 @@
     "test:e2e": "playwright test --config tests/e2e/playwright.config.ts"
   },
   "devDependencies": {
+    "@aws-sdk/client-cognito-identity-provider": "^3.777.0",
     "@chronograph/control-plane": "workspace:*",
     "@chronograph/db": "workspace:*",
     "@chronograph/eslint-plugin": "workspace:*",
     "@chronograph/protocol": "workspace:*",
     "@chronograph/worker": "workspace:*",
     "@eslint/js": "^9.22.0",
+    "@playwright/test": "^1.51.0",
     "@simplewebauthn/server": "^13.1.1",
     "@testcontainers/postgresql": "^10.22.0",
     "@testcontainers/redis": "^10.22.0",

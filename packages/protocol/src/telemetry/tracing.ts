@@ -8,7 +8,31 @@ import {
   type Span,
   type Tracer,
 } from "@opentelemetry/api";
+import { OTLPTraceExporter } from "@opentelemetry/exporter-trace-otlp-grpc";
+import { resourceFromAttributes } from "@opentelemetry/resources";
+import { NodeSDK } from "@opentelemetry/sdk-node";
+import { ATTR_SERVICE_NAME } from "@opentelemetry/semantic-conventions";
 import type { TraceContext } from "../events.js";
+
+export function initOtelSdk(serviceName: string): { shutdown: () => Promise<void> } {
+  const endpoint = process.env.OTEL_EXPORTER_OTLP_ENDPOINT;
+  if (!endpoint) {
+    return { shutdown: async () => {} };
+  }
+  const exporter = new OTLPTraceExporter({ url: endpoint });
+  const sdk = new NodeSDK({
+    resource: resourceFromAttributes({ [ATTR_SERVICE_NAME]: serviceName }),
+    traceExporter: exporter,
+  });
+  sdk.start();
+  return {
+    shutdown: () => sdk.shutdown().catch(() => {}),
+  };
+}
+
+export function getTracer(name = "chronograph"): Tracer {
+  return trace.getTracer(name);
+}
 
 export function injectTraceContext(): TraceContext | null {
   const carrier: Record<string, string> = {};

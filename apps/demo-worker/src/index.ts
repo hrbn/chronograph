@@ -1,5 +1,6 @@
 import os from "node:os";
 import type { QueueMode } from "@chronograph/protocol";
+import { initOtelSdk } from "@chronograph/protocol/telemetry";
 import {
   ChronographWorker,
   createClientCredentialsAuthProvider,
@@ -30,6 +31,11 @@ async function resolveWorkerId(): Promise<string> {
 }
 
 async function main(): Promise<void> {
+  const otel = initOtelSdk(
+    process.env.CHRONOGRAPH_QUEUE_MODE === "shadow"
+      ? "chronograph-worker-shadow"
+      : "chronograph-worker-live",
+  );
   const controlPlaneUrl = process.env.CHRONOGRAPH_CONTROL_PLANE_URL ?? "http://localhost:8080";
   const queueName = process.env.CHRONOGRAPH_QUEUE_NAME ?? "payments";
   const queueMode = (process.env.CHRONOGRAPH_QUEUE_MODE === "shadow" ? "shadow" : "live") as QueueMode;
@@ -107,6 +113,7 @@ async function main(): Promise<void> {
   const shutdown = async (sig: string) => {
     console.log(JSON.stringify({ level: "info", workerId, signal: sig, msg: "Draining worker on signal" }));
     await worker.stop();
+    await otel.shutdown();
     process.exit(0);
   };
 

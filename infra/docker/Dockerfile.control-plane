@@ -8,9 +8,10 @@ FROM base AS builder
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml turbo.json tsconfig.base.json ./
 COPY packages ./packages
 COPY apps/control-plane ./apps/control-plane
+COPY apps/web ./apps/web
 
-RUN pnpm install --frozen-lockfile --filter @chronograph/control-plane...
-RUN pnpm --filter @chronograph/control-plane... build
+RUN pnpm install --frozen-lockfile --filter @chronograph/control-plane... --filter @chronograph/web...
+RUN pnpm --filter @chronograph/control-plane... --filter @chronograph/web... build
 RUN pnpm --filter @chronograph/control-plane --prod deploy --legacy /deploy
 
 FROM node:22-alpine AS runner
@@ -20,6 +21,8 @@ ENV NODE_ENV=production
 COPY --from=builder --chown=node:node /deploy ./
 # Ensure SQL migrations are available for runtime migration tooling
 COPY --from=builder --chown=node:node /app/packages/db/migrations ./node_modules/@chronograph/db/migrations
+# Bundle built Vite SPA static assets served by @fastify/static on /
+COPY --from=builder --chown=node:node /app/apps/web/dist ./web-dist
 
 USER node
 EXPOSE 8080 9091
