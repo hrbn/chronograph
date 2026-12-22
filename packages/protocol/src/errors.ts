@@ -134,6 +134,21 @@ export class NonDeterminismError extends ChronographError {
   }
 }
 
+export class ActivityTimeoutError extends ChronographError {
+  readonly activityName: string;
+  readonly timeoutMs: number;
+
+  constructor(activityName: string, timeoutMs: number) {
+    super(`Activity "${activityName}" exceeded execution timeout of ${timeoutMs}ms`, {
+      code: "ACTIVITY_TIMEOUT",
+      retryable: true,
+      details: { activityName, timeoutMs },
+    });
+    this.activityName = activityName;
+    this.timeoutMs = timeoutMs;
+  }
+}
+
 export class PayloadTooLargeError extends ChronographError {
   readonly byteLength: number;
   readonly maxBytes: number;

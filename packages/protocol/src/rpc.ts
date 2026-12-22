@@ -135,6 +135,8 @@ export interface ClaimedTask {
   fenceToken: string;
   attempt: number;
   maxAttempts: number;
+  timeoutMs?: number | undefined;
+  activityInvocationIndex?: number | undefined;
   leasedUntil: string;
   lastSeq: number;
   scheduledAt?: string | undefined;

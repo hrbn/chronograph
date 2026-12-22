@@ -653,4 +653,204 @@ describe("@chronograph/core deterministic replay (fast-check)", () => {
       expect(res.error.message).toContain("microtask tick guard");
     }
   });
+
+  it("quarantines when a new build removes a trailing activity or an entire parallel branch", async () => {
+    const impls = {
+      double: (n: unknown) => (n as number) * 2,
+      add: (p: unknown) => (p as { a: number; b: number }).a + (p as { a: number; b: number }).b,
+    };
+
+    // Case 1: trailing activity removed
+    const twoStepV1 = async (ctx: WorkflowContext) => {
+      const a = await ctx.activity<number, number>(doubleAct, 5);
+      const b = await ctx.activity<{ a: number; b: number }, number>(addAct, { a, b: 3 });
+      return b;
+    };
+    const oneStepV2 = async (ctx: WorkflowContext) => {
+      const a = await ctx.activity<number, number>(doubleAct, 5);
+      return a; // removed second activity!
+    };
+    const run1 = await simulateWorkflow(twoStepV1, {}, impls);
+    const replay1 = await replayWorkflowTurn({
+      workflowRun: oneStepV2,
+      input: {},
+      history: run1.history,
+      workerBuildId: "v2-dropped-tail",
+    });
+    expect(replay1.kind).toBe("QUARANTINE");
+    if (replay1.kind === "QUARANTINE") {
+      expect(replay1.diff.expected).toContain("add");
+      expect(replay1.diff.actual).toBe("WORKFLOW_COMPLETED");
+    }
+
+    // Case 2: entire parallel branch removed
+    const parallelV1 = async (ctx: WorkflowContext) => {
+      const res = await ctx.all({
+        left: (b) => b.activity<number, number>(doubleAct, 2),
+        right: (b) => b.activity<{ a: number; b: number }, number>(addAct, { a: 1, b: 2 }),
+      });
+      return res.left + res.right;
+    };
+    const parallelV2 = async (ctx: WorkflowContext) => {
+      const res = await ctx.all({
+        left: (b) => b.activity<number, number>(doubleAct, 2),
+      });
+      return res.left;
+    };
+    const run2 = await simulateWorkflow(parallelV1, {}, impls);
+    const replay2 = await replayWorkflowTurn({
+      workflowRun: parallelV2,
+      input: {},
+      history: run2.history,
+      workerBuildId: "v2-dropped-branch",
+    });
+    expect(replay2.kind).toBe("QUARANTINE");
+    if (replay2.kind === "QUARANTINE") {
+      expect(replay2.diff.expected).toContain("add");
+    }
+  });
+
+  it("records RESOLVE_RACE and cancels losing branches even when the winning branch rejects", async () => {
+    const raceCatchWf = async (ctx: WorkflowContext) => {
+      try {
+        await ctx.race({
+          fast: (b) => b.activity<number, number>(doubleAct, 1),
+          slow: (b) => b.activity<{ a: number; b: number }, number>(addAct, { a: 1, b: 2 }),
+        });
+        return "won";
+      } catch {
+        return "caught-rejection";
+      }
+    };
+
+    const history: WorkflowEvent[] = [
+      {
+        runId: "r-race-rej",
+        seq: 1,
+        tenantId: "t1",
+        eventType: "WORKFLOW_STARTED",
+        commandId: null,
+        scheduledSeq: null,
+        workerBuildId: "v1",
+        payload: { workflowName: "race-rej", workflowId: "wf-rr", queueName: "default", input: defaultPayloadCodec.encode({}) },
+        traceContext: null,
+        createdAt: "2026-12-22T00:00:00.000Z",
+      },
+      {
+        runId: "r-race-rej",
+        seq: 2,
+        tenantId: "t1",
+        eventType: "ACTIVITY_SCHEDULED",
+        commandId: "root/race:0/branch:fast/act:0:double",
+        scheduledSeq: null,
+        workerBuildId: "v1",
+        payload: { activityName: "double", queueName: "default", input: defaultPayloadCodec.encode(1), maxAttempts: 1, timeoutMs: 5_000 },
+        traceContext: null,
+        createdAt: "2026-12-22T00:00:00.000Z",
+      },
+      {
+        runId: "r-race-rej",
+        seq: 3,
+        tenantId: "t1",
+        eventType: "ACTIVITY_SCHEDULED",
+        commandId: "root/race:0/branch:slow/act:0:add",
+        scheduledSeq: null,
+        workerBuildId: "v1",
+        payload: { activityName: "add", queueName: "default", input: defaultPayloadCodec.encode({ a: 1, b: 2 }), maxAttempts: 1, timeoutMs: 5_000 },
+        traceContext: null,
+        createdAt: "2026-12-22T00:00:00.000Z",
+      },
+      {
+        runId: "r-race-rej",
+        seq: 4,
+        tenantId: "t1",
+        eventType: "WORKFLOW_TURN_COMPLETED",
+        commandId: null,
+        scheduledSeq: null,
+        workerBuildId: "v1",
+        payload: { commandCount: 2 },
+        traceContext: null,
+        createdAt: "2026-12-22T00:00:00.000Z",
+      },
+      {
+        runId: "r-race-rej",
+        seq: 5,
+        tenantId: "t1",
+        eventType: "ACTIVITY_FAILED",
+        commandId: "root/race:0/branch:fast/act:0:double",
+        scheduledSeq: 2,
+        workerBuildId: "v1",
+        payload: {
+          activityName: "double",
+          error: { name: "Error", message: "boom", code: "ACTIVITY_ERROR", retryable: false },
+        },
+        traceContext: null,
+        createdAt: "2026-12-22T00:00:01.000Z",
+      },
+    ];
+
+    const res = await replayWorkflowTurn({
+      workflowRun: raceCatchWf,
+      input: {},
+      history,
+      workerBuildId: "v1",
+    });
+    expect(res.kind).toBe("COMPLETE");
+    if (res.kind === "COMPLETE") {
+      expect(res.output).toBe("caught-rejection");
+      expect(res.hasRaceResolution).toBe(true);
+      expect(res.commands.some((c) => c.type === "RESOLVE_RACE" && c.winnerBranchKey === "fast")).toBe(true);
+      expect(res.commands.some((c) => c.type === "CANCEL_ACTIVITY" && c.activityName === "add")).toBe(true);
+    }
+  });
+
+  it("removes buffered signal START_TIMER when a matching SIGNAL_RECEIVED is already available", async () => {
+    const wf = async (ctx: WorkflowContext) => {
+      const val = await ctx.waitForSignal<string>("early-sig", { timeout: "30s" });
+      return `got:${val}`;
+    };
+
+    const history: WorkflowEvent[] = [
+      {
+        runId: "r-early-sig",
+        seq: 1,
+        tenantId: "t1",
+        eventType: "WORKFLOW_STARTED",
+        commandId: null,
+        scheduledSeq: null,
+        workerBuildId: "v1",
+        payload: { workflowName: "early", workflowId: "wf-e", queueName: "default", input: defaultPayloadCodec.encode({}) },
+        traceContext: null,
+        createdAt: "2026-12-22T00:00:00.000Z",
+      },
+      {
+        runId: "r-early-sig",
+        seq: 2,
+        tenantId: "t1",
+        eventType: "SIGNAL_RECEIVED",
+        commandId: null,
+        scheduledSeq: null,
+        workerBuildId: null,
+        payload: {
+          signalName: "early-sig",
+          idempotencyKey: "k-early",
+          payload: defaultPayloadCodec.encode("hello"),
+        },
+        traceContext: null,
+        createdAt: "2026-12-22T00:00:00.100Z",
+      },
+    ];
+
+    const res = await replayWorkflowTurn({
+      workflowRun: wf,
+      input: {},
+      history,
+      workerBuildId: "v1",
+    });
+    expect(res.kind).toBe("COMPLETE");
+    if (res.kind === "COMPLETE") {
+      expect(res.output).toBe("got:hello");
+      expect(res.commands.filter((c) => c.type === "START_TIMER")).toHaveLength(0);
+    }
+  });
 });

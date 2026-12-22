@@ -210,4 +210,79 @@ describe("@chronograph/worker", () => {
 
     expect(transport.releaseTask).toHaveBeenCalledWith("2", { fenceToken: "1" });
   });
+
+  it("enforces configured activity execution timeoutMs independently of lease heartbeats", async () => {
+    let observedAbort = false;
+    const hangingActivity = defineActivity({
+      name: "hang-forever",
+      input: z.object({}),
+      async run(ctx) {
+        ctx.signal.addEventListener("abort", () => {
+          observedAbort = true;
+        });
+        // Permanently pending promise ignoring abort
+        return new Promise<never>(() => {});
+      },
+    });
+
+    const transport = makeMockTransport();
+    await executeActivityTask({
+      task: makeActivityTask({
+        activityName: "hang-forever",
+        payload: defaultPayloadCodec.encode({}),
+        timeoutMs: 80,
+      }),
+      activity: hangingActivity,
+      workerQueueMode: "live",
+      workerBuildId: "v1",
+      leaseDurationMs: 10_000,
+      transport,
+    });
+
+    expect(observedAbort).toBe(true);
+    expect(transport.completeTask).not.toHaveBeenCalled();
+    expect(transport.failTask).toHaveBeenCalledTimes(1);
+    const req = (transport.failTask as ReturnType<typeof vi.fn>).mock.calls[0]![1] as FailTaskRequest;
+    expect(req.retryable).toBe(true);
+    expect(req.error.code).toBe("ACTIVITY_TIMEOUT");
+  });
+
+  it("matches shadow mocks using authoritative per-activity activityInvocationIndex instead of branch ordinal", async () => {
+    const actB = defineActivity({
+      name: "charge-card",
+      input: z.object({ amount: z.number() }),
+      async run() {
+        throw new Error("Should be mocked in shadow");
+      },
+    });
+
+    const transport = makeMockTransport();
+    // commandId has branch ordinal act:1 (second activity overall), while per-activity invocation index is 0
+    await executeActivityTask({
+      task: makeActivityTask({
+        isShadow: true,
+        queueMode: "shadow",
+        activityName: "charge-card",
+        commandId: "root/act:1:charge-card",
+        activityInvocationIndex: 0,
+        mockOverrides: {
+          "charge-card": [
+            { invocationIndex: 0, output: { charged: "first-invocation" } },
+            { invocationIndex: 1, output: { charged: "second-invocation" } },
+          ],
+        },
+      }),
+      activity: actB,
+      workerQueueMode: "shadow",
+      workerBuildId: "v1",
+      leaseDurationMs: 10_000,
+      transport,
+    });
+
+    expect(transport.completeTask).toHaveBeenCalledTimes(1);
+    const call = (transport.completeTask as ReturnType<typeof vi.fn>).mock.calls[0]![1] as {
+      output: { data: unknown };
+    };
+    expect(call.output.data).toEqual({ charged: "first-invocation" });
+  });
 });

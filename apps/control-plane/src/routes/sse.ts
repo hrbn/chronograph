@@ -49,11 +49,15 @@ export function registerSseRoutes(app: FastifyInstance, deps: SseRoutesDeps): vo
       }
     };
 
-    const unsub = deps.wakeupBus.subscribeTenantRuns(principal.tenantId, (runId) => {
+    const unsub = await deps.wakeupBus.subscribeTenantRunsReady(principal.tenantId, (runId) => {
       if (!closed && !reply.raw.writableEnded) {
         reply.raw.write(`event: run_updated\ndata: ${JSON.stringify({ runId })}\n\n`);
       }
     });
+    if (req.raw.destroyed || reply.raw.writableEnded) {
+      unsub();
+      return;
+    }
 
     const hbTimer = setInterval(() => {
       if (!closed && !reply.raw.writableEnded) {
@@ -159,17 +163,22 @@ export function registerSseRoutes(app: FastifyInstance, deps: SseRoutesDeps): vo
       }
     };
 
-    // 1. Subscribe BEFORE initial DB catch-up to prevent missing events during handoff
-    const unsub = deps.wakeupBus.subscribeRunEvents(runId, (seq) => {
+    // 1. Await active Redis subscription BEFORE initial DB catch-up to close the subscribe/read race window
+    const unsub = await deps.wakeupBus.subscribeRunEventsReady(runId, (seq) => {
       if (seq === 0 || seq > lastSentSeq) {
         void flushFromDb();
       }
     });
+    if (req.raw.destroyed || reply.raw.writableEnded) {
+      unsub();
+      return;
+    }
 
-    // 2. Heartbeat comment every 15s
+    // 2. Heartbeat comment every 15s (also runs periodic reconciliation safety check)
     const hbTimer = setInterval(() => {
       if (!closed && !reply.raw.writableEnded) {
         reply.raw.write(": heartbeat\n\n");
+        void flushFromDb();
       }
     }, heartbeatMs);
     hbTimer.unref?.();

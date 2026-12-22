@@ -155,6 +155,7 @@ export async function claimTaskBatch(
          AND queue_mode = $4
          AND task_type = $5
          AND status = 'PENDING'
+         AND cancel_requested = false
          AND available_at <= now()
        ORDER BY available_at ASC, id ASC
        LIMIT $6`,
@@ -185,6 +186,7 @@ export async function claimTaskBatch(
       `SELECT id, workflow_id, workflow_name, namespace, is_shadow, mock_overrides_json, last_seq
        FROM chronograph.workflow_runs
        WHERE id = ANY($1::uuid[])
+         AND status IN ('RUNNING', 'SUSPENDED')
        ORDER BY id ASC
        FOR UPDATE SKIP LOCKED`,
       [distinctRunIds],
@@ -248,6 +250,7 @@ export async function claimTaskBatch(
       fence_token: string;
       attempt: number;
       max_attempts: number;
+      timeout_ms: number;
       leased_until: Date;
       available_at: Date;
       server_now: Date;
@@ -259,6 +262,7 @@ export async function claimTaskBatch(
          WHERE id = ANY($1::bigint[])
            AND run_id = ANY($2::uuid[])
            AND status = 'PENDING'
+           AND cancel_requested = false
            AND available_at <= now()
          ORDER BY available_at ASC, id ASC
          LIMIT $3
@@ -274,7 +278,7 @@ export async function claimTaskBatch(
        WHERE t.id = candidates.id
        RETURNING t.id, t.tenant_id, t.namespace, t.queue_name, t.queue_mode, t.task_type,
                  t.run_id, t.scheduled_seq, t.command_id, t.activity_name, t.payload_json,
-                 t.fence_token, t.attempt, t.max_attempts, t.leased_until, t.available_at,
+                 t.fence_token, t.attempt, t.max_attempts, t.timeout_ms, t.leased_until, t.available_at,
                  now() AS server_now, t.trace_context`,
       [
         candidateTaskIds,
@@ -326,8 +330,32 @@ export async function claimTaskBatch(
       }
     }
 
+    // For shadow ACTIVITY tasks, compute run-wide per-activity invocation index across stitched CoW history
+    const shadowInvIndexByTaskId = new Map<string, number>();
+    if (params.taskType === "ACTIVITY") {
+      for (const row of claimed.rows) {
+        const run = runMap.get(row.run_id)!;
+        if (run.is_shadow && row.activity_name && row.scheduled_seq !== null) {
+          const cntRes = await client.query<{ cnt: string }>(
+            `SELECT count(*)::text AS cnt
+             FROM chronograph.run_fork_segments seg
+             JOIN chronograph.workflow_events e
+               ON e.run_id = seg.source_run_id
+              AND e.seq BETWEEN seg.from_seq AND seg.to_seq
+             WHERE seg.run_id = $1
+               AND e.event_type = 'ACTIVITY_SCHEDULED'
+               AND e.payload_json->>'activityName' = $2
+               AND e.seq < $3`,
+            [row.run_id, row.activity_name, row.scheduled_seq],
+          );
+          shadowInvIndexByTaskId.set(row.id, Number(cntRes.rows[0]?.cnt ?? "0"));
+        }
+      }
+    }
+
     return claimed.rows.map((row) => {
       const run = runMap.get(row.run_id)!;
+      const activityInvocationIndex = shadowInvIndexByTaskId.get(row.id);
       return {
         id: row.id,
         tenantId: row.tenant_id,
@@ -346,6 +374,8 @@ export async function claimTaskBatch(
         fenceToken: row.fence_token,
         attempt: row.attempt,
         maxAttempts: row.max_attempts,
+        timeoutMs: row.timeout_ms,
+        ...(activityInvocationIndex !== undefined ? { activityInvocationIndex } : {}),
         leasedUntil: row.leased_until.toISOString(),
         lastSeq: run.last_seq,
         scheduledAt: row.available_at.toISOString(),
@@ -483,6 +513,16 @@ export async function completeActivityTask(
   const run = runRes.rows[0];
   if (!run) return { ok: false, conflict: "FENCE_MISMATCH", wakeups: [] };
 
+  // Never execute turns for terminal or quarantined runs; retire the stale turn if still present
+  if (run.status !== "RUNNING" && run.status !== "SUSPENDED") {
+    await client.query(
+      `DELETE FROM chronograph.task_queue
+       WHERE id = $1 AND run_id = $2 AND task_type = 'WORKFLOW_TURN' AND fence_token = $3`,
+      [taskId, run.id, req.fenceToken],
+    );
+    return { ok: false, conflict: "FENCE_MISMATCH", wakeups: [] };
+  }
+
   // 5. Delete task_queue row guarded by fence_token
   const delRes = await client.query<{
     scheduled_seq: number | null;
@@ -578,6 +618,7 @@ export async function archiveDeadLetterTask(
       namespace: string;
       queueName: string;
       isShadow: boolean;
+      status: string;
       lastSeq: number;
     };
     error: SerializedErrorEnvelope;
@@ -587,6 +628,7 @@ export async function archiveDeadLetterTask(
 ): Promise<{ nextSeq: number; wakeups: WakeupHint[] }> {
   const { task, run, error, failureReason } = opts;
   const wakeups: WakeupHint[] = [];
+  const isRunnable = run.status === "RUNNING" || run.status === "SUSPENDED";
 
   await client.query("DELETE FROM chronograph.task_queue WHERE id = $1", [task.id]);
   await client.query(
@@ -635,24 +677,27 @@ export async function archiveDeadLetterTask(
       run.id,
       nextSeq,
     ]);
-    const { enqueued } = await enqueueCoalescedWorkflowTurn(client, {
-      id: run.id,
-      tenantId: run.tenantId,
-      namespace: run.namespace,
-      queueName: run.queueName,
-      isShadow: run.isShadow,
-      traceContext: task.traceContext,
-    });
-    if (enqueued) {
-      wakeups.push({
+    // Guard against restarting terminal or quarantined runs on late parallel activity failures
+    if (isRunnable) {
+      const { enqueued } = await enqueueCoalescedWorkflowTurn(client, {
+        id: run.id,
         tenantId: run.tenantId,
+        namespace: run.namespace,
         queueName: run.queueName,
-        queueMode: run.isShadow ? "shadow" : "live",
-        taskType: "WORKFLOW_TURN",
-        runId: run.id,
+        isShadow: run.isShadow,
+        traceContext: task.traceContext,
       });
+      if (enqueued) {
+        wakeups.push({
+          tenantId: run.tenantId,
+          queueName: run.queueName,
+          queueMode: run.isShadow ? "shadow" : "live",
+          taskType: "WORKFLOW_TURN",
+          runId: run.id,
+        });
+      }
     }
-  } else {
+  } else if (isRunnable) {
     await appendWorkflowEvent(client, {
       runId: run.id,
       seq: nextSeq,
@@ -675,7 +720,7 @@ export async function archiveDeadLetterTask(
     );
   }
 
-  return { nextSeq, wakeups };
+  return { nextSeq: task.taskType === "ACTIVITY" || isRunnable ? nextSeq : run.lastSeq, wakeups };
 }
 
 interface PlannedCommand {
@@ -745,6 +790,16 @@ export async function completeWorkflowTurn(
   );
   const run = runRes.rows[0];
   if (!run) return { ok: false, conflict: "FENCE_MISMATCH", wakeups: [] };
+
+  // Never execute turns for terminal or quarantined runs; retire the stale turn if still present
+  if (run.status !== "RUNNING" && run.status !== "SUSPENDED") {
+    await client.query(
+      `DELETE FROM chronograph.task_queue
+       WHERE id = $1 AND run_id = $2 AND task_type = 'WORKFLOW_TURN' AND fence_token = $3`,
+      [taskId, run.id, req.fenceToken],
+    );
+    return { ok: false, conflict: "FENCE_MISMATCH", wakeups: [] };
+  }
 
   // Unlocked pre-check of fence_token (re-verified authoritatively at step #5 DELETE under SAVEPOINT)
   const peekTurn = await client.query<{
@@ -957,8 +1012,8 @@ export async function completeWorkflowTurn(
         `INSERT INTO chronograph.task_queue (
            tenant_id, namespace, queue_name, queue_mode, task_type,
            run_id, scheduled_seq, command_id, activity_name, payload_json,
-           status, max_attempts, trace_context
-         ) VALUES ($1, $2, $3, $4, 'ACTIVITY', $5, $6, $7, $8, $9::jsonb, 'PENDING', $10, $11::jsonb)`,
+           status, max_attempts, timeout_ms, trace_context
+         ) VALUES ($1, $2, $3, $4, 'ACTIVITY', $5, $6, $7, $8, $9::jsonb, 'PENDING', $10, $11, $12::jsonb)`,
         [
           run.tenant_id,
           run.namespace,
@@ -970,6 +1025,7 @@ export async function completeWorkflowTurn(
           cmd.activityName,
           JSON.stringify(cmd.input),
           cmd.maxAttempts,
+          cmd.timeoutMs,
           traceCtx ? JSON.stringify(traceCtx) : null,
         ],
       );
@@ -1305,9 +1361,10 @@ export async function failTask(
     workflow_name: string;
     queue_name: string;
     is_shadow: boolean;
+    status: string;
     last_seq: number;
   }>(
-    `SELECT id, tenant_id, namespace, workflow_name, queue_name, is_shadow, last_seq
+    `SELECT id, tenant_id, namespace, workflow_name, queue_name, is_shadow, status, last_seq
      FROM chronograph.workflow_runs
      WHERE id = $1
      FOR UPDATE`,
@@ -1328,13 +1385,14 @@ export async function failTask(
     command_id: string | null;
     activity_name: string | null;
     payload_json: unknown;
+    cancel_requested: boolean;
     attempt: number;
     max_attempts: number;
     trace_context: TraceContext | null;
   }>(
     `SELECT id, tenant_id, namespace, queue_name, queue_mode, task_type,
             scheduled_seq, command_id, activity_name, payload_json,
-            attempt, max_attempts, trace_context
+            cancel_requested, attempt, max_attempts, trace_context
      FROM chronograph.task_queue
      WHERE id = $1 AND fence_token = $2 AND status = 'LEASED'
      FOR UPDATE`,
@@ -1342,6 +1400,21 @@ export async function failTask(
   );
   const task = taskRes.rows[0];
   if (!task) return { ok: false, conflict: "FENCE_MISMATCH", deadLettered: false, wakeups: [] };
+
+  const isRunnable = run.status === "RUNNING" || run.status === "SUSPENDED";
+  // Retire canceled tasks or tasks belonging to non-runnable runs cleanly without retrying or restarting
+  if (task.cancel_requested || !isRunnable) {
+    await client.query("DELETE FROM chronograph.task_queue WHERE id = $1", [task.id]);
+    return {
+      ok: true,
+      deadLettered: false,
+      queueName: task.queue_name,
+      taskType: task.task_type,
+      workflowName: run.workflow_name,
+      runId: run.id,
+      wakeups: [],
+    };
+  }
 
   if (req.retryable && task.attempt < task.max_attempts) {
     const backoffMs = computeRetryBackoffMs(task.attempt);
@@ -1388,6 +1461,7 @@ export async function failTask(
       namespace: run.namespace,
       queueName: run.queue_name,
       isShadow: run.is_shadow,
+      status: run.status,
       lastSeq: run.last_seq,
     },
     error: req.error,

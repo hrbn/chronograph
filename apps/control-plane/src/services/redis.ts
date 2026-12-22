@@ -17,6 +17,7 @@ export class RedisCoordinator {
   private readonly metrics: ChronographMetrics;
   private readonly localEmitter = new EventEmitter();
   private readonly channelRefCounts = new Map<string, number>();
+  private readonly pendingSubscribes = new Map<string, Promise<void>>();
   private readonly memorySlidingWindows = new Map<string, number[]>();
   private pubReady = false;
   private subReady = false;
@@ -121,17 +122,56 @@ export class RedisCoordinator {
   }
 
   subscribe(channel: string, listener: (message: string) => void): () => void {
+    const { unsubscribe } = this.subscribeInternal(channel, listener);
+    return unsubscribe;
+  }
+
+  /**
+   * Registers the listener and awaits Redis SUBSCRIBE acknowledgment before resolving,
+   * closing the subscribe-before-catch-up race window for lossless SSE streams.
+   */
+  async subscribeReady(channel: string, listener: (message: string) => void): Promise<() => void> {
+    const { unsubscribe, ready } = this.subscribeInternal(channel, listener);
+    await ready;
+    return unsubscribe;
+  }
+
+  private subscribeInternal(
+    channel: string,
+    listener: (message: string) => void,
+  ): { unsubscribe: () => void; ready: Promise<void> } {
     this.localEmitter.on(channel, listener);
     const prev = this.channelRefCounts.get(channel) ?? 0;
     this.channelRefCounts.set(channel, prev + 1);
-    if (prev === 0 && this.sub && this.subReady) {
-      void this.sub.subscribe(channel).catch(() => {});
+
+    let ready: Promise<void> = Promise.resolve();
+    if (this.sub && this.subReady) {
+      if (prev === 0) {
+        const subPromise = this.sub
+          .subscribe(channel)
+          .then(() => {})
+          .catch(() => {
+            this.subReady = false;
+            this.metrics.redisDegraded.set(1);
+          })
+          .finally(() => {
+            if (this.pendingSubscribes.get(channel) === subPromise) {
+              this.pendingSubscribes.delete(channel);
+            }
+          });
+        this.pendingSubscribes.set(channel, subPromise);
+        ready = subPromise;
+      } else {
+        ready = this.pendingSubscribes.get(channel) ?? Promise.resolve();
+      }
     }
-    return () => {
+
+    const unsubscribe = () => {
       this.localEmitter.off(channel, listener);
       const cur = (this.channelRefCounts.get(channel) ?? 1) - 1;
       if (cur <= 0) {
         this.channelRefCounts.delete(channel);
+        this.pendingSubscribes.delete(channel);
         if (this.sub && this.subReady) {
           void this.sub.unsubscribe(channel).catch(() => {});
         }
@@ -139,6 +179,7 @@ export class RedisCoordinator {
         this.channelRefCounts.set(channel, cur);
       }
     };
+    return { unsubscribe, ready };
   }
 
   /**
