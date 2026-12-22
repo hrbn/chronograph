@@ -9,6 +9,7 @@ import {
   runMigrations,
   withTenantTx,
 } from "@chronograph/db";
+import { loadConfig } from "../src/config.js";
 import { computeWebhookSignature } from "../src/routes/webhooks.js";
 import { buildControlPlaneServer } from "../src/server.js";
 
@@ -45,16 +46,15 @@ describe("Control Plane Webhooks & Runs Lifecycle Routes (PostgreSQL 17)", () =>
     tenantId = t.rows[0]!.id;
 
     const built = await buildControlPlaneServer({
-      config: {
-        PORT: 0,
+      config: loadConfig({
+        PORT: "0",
         HOST: "127.0.0.1",
-        SCHEDULER_METRICS_PORT: 9091,
         DATABASE_URL_API: withRole(baseUri, "chronograph_api", "api_pass"),
         CHRONOGRAPH_AUTH_MODE: "dev",
         CHRONOGRAPH_DEV_WORKER_TOKEN: "dev-token",
         CHRONOGRAPH_DEV_TENANT_ID: tenantId,
         LOG_LEVEL: "silent",
-      },
+      }),
       apiPool,
     });
     app = built.app;

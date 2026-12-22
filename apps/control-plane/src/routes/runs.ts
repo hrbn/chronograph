@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import type { FastifyInstance } from "fastify";
 import type pg from "pg";
 import { z } from "zod";
 import {
@@ -15,39 +15,12 @@ import {
   EncodedPayloadSchema,
   TraceContextSchema,
 } from "@chronograph/protocol";
-import type { ControlPlaneConfig } from "../config.js";
-import type { WakeupBus } from "./worker-rpc.js";
+import { enforcePrincipal, type PrincipalResolver } from "../plugins/csrf-rbac.js";
+import type { WakeupBus } from "../services/wakeup.js";
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-export interface ApiPrincipal {
-  tenantId: string;
-  actorId: string;
-  roles: string[];
-}
-
-export type ApiAuthResolver = (
-  req: FastifyRequest,
-  requiredRoles?: string[],
-) => Promise<ApiPrincipal | null>;
-
-export function createDevApiAuthResolver(config: ControlPlaneConfig): ApiAuthResolver {
-  return async (req) => {
-    const headerTenant = req.headers["x-chronograph-tenant-id"];
-    const tenantId =
-      typeof headerTenant === "string" && UUID_REGEX.test(headerTenant)
-        ? headerTenant
-        : config.CHRONOGRAPH_DEV_TENANT_ID;
-    if (!tenantId) return null;
-    const headerActor = req.headers["x-chronograph-actor-id"];
-    const actorId = typeof headerActor === "string" && headerActor.length > 0 ? headerActor : "dev-operator";
-    return {
-      tenantId,
-      actorId,
-      roles: ["tenant_admin", "operator", "finance_approver", "viewer"],
-    };
-  };
-}
+export type ApiAuthResolver = PrincipalResolver;
 
 const StartRunBodySchema = z.object({
   workflowName: z.string().min(1),
@@ -95,18 +68,11 @@ export interface RunsRoutesDeps {
 }
 
 export function registerRunsRoutes(app: FastifyInstance, deps: RunsRoutesDeps): void {
-  async function requirePrincipal(
-    req: FastifyRequest,
-    reply: FastifyReply,
+  const requirePrincipal = (
+    req: Parameters<typeof enforcePrincipal>[1],
+    reply: Parameters<typeof enforcePrincipal>[2],
     roles?: string[],
-  ): Promise<ApiPrincipal | null> {
-    const principal = await deps.resolvePrincipal(req, roles);
-    if (!principal) {
-      await reply.code(401).send({ error: "Unauthorized" });
-      return null;
-    }
-    return principal;
-  }
+  ) => enforcePrincipal(deps.resolvePrincipal, req, reply, roles);
 
   app.get("/v1/runs", async (req, reply) => {
     const principal = await requirePrincipal(req, reply, ["viewer", "operator", "finance_approver", "tenant_admin"]);
@@ -173,6 +139,7 @@ export function registerRunsRoutes(app: FastifyInstance, deps: RunsRoutesDeps): 
           taskType: "WORKFLOW_TURN",
         },
       ]);
+      deps.wakeupBus.publishRunEvent(row.run_id, 1);
       return reply.code(201).send({ runId: row.run_id, outcome: row.outcome });
     }
 
@@ -305,6 +272,7 @@ export function registerRunsRoutes(app: FastifyInstance, deps: RunsRoutesDeps): 
     if (!res.canceled) {
       return reply.code(409).send({ error: `Run is already terminal (${res.status})`, status: res.status });
     }
+    deps.wakeupBus.publishRunEvent(req.params.id, 0);
     return { canceled: true, status: res.status };
   });
 
@@ -339,6 +307,7 @@ export function registerRunsRoutes(app: FastifyInstance, deps: RunsRoutesDeps): 
         },
       ]);
     }
+    deps.wakeupBus.publishRunEvent(req.params.id, 0);
     return { unquarantined: true };
   });
 }

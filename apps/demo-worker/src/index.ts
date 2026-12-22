@@ -1,6 +1,10 @@
 import os from "node:os";
 import type { QueueMode } from "@chronograph/protocol";
-import { ChronographWorker, HttpWorkerTransport } from "@chronograph/worker";
+import {
+  ChronographWorker,
+  createClientCredentialsAuthProvider,
+  HttpWorkerTransport,
+} from "@chronograph/worker";
 import { payoutActivities } from "./activities/payout.activities.js";
 import { vendorPayoutWorkflow } from "./workflows/vendor-payout.workflow.js";
 
@@ -39,15 +43,31 @@ async function main(): Promise<void> {
   const workerBuildId = process.env.CHRONOGRAPH_WORKER_BUILD_ID ?? "demo-v1";
   const workerId = await resolveWorkerId();
 
+  const clientId = process.env.CHRONOGRAPH_WORKER_CLIENT_ID;
+  const clientSecret = process.env.CHRONOGRAPH_WORKER_CLIENT_SECRET;
+
+  const authProvider =
+    clientId && clientSecret
+      ? createClientCredentialsAuthProvider({
+          baseUrl: controlPlaneUrl,
+          clientId,
+          clientSecret,
+          workerBuildId,
+        })
+      : null;
+
   const transport = new HttpWorkerTransport({
     baseUrl: controlPlaneUrl,
-    getHeaders: async () => ({
-      authorization: `Bearer ${devToken}`,
-      ...(devTenantId ? { "x-chronograph-tenant-id": devTenantId } : {}),
-      "x-chronograph-queues": queueName,
-      "x-chronograph-queue-mode": queueMode,
-      "x-chronograph-build-id": workerBuildId,
-    }),
+    getHeaders: authProvider
+      ? () => authProvider.getHeaders()
+      : async () => ({
+          authorization: `Bearer ${devToken}`,
+          ...(devTenantId ? { "x-chronograph-tenant-id": devTenantId } : {}),
+          "x-chronograph-queues": queueName,
+          "x-chronograph-queue-mode": queueMode,
+          "x-chronograph-build-id": workerBuildId,
+        }),
+    ...(authProvider ? { onClose: () => authProvider.stop() } : {}),
   });
 
   const worker = new ChronographWorker({
