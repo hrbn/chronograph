@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.turbo/
+coverage/
+infra/.terraform/
+infra/.terraform.lock.hcl
+*.tfstate
+*.tfstate.*
+.DS_Store
