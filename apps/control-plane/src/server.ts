@@ -6,6 +6,12 @@ import type { ControlPlaneConfig } from "./config.js";
 import { createDevWorkerAuthVerifier, type WorkerAuthVerifier } from "./plugins/worker-auth.js";
 import { registerHealthRoutes } from "./routes/health.js";
 import {
+  createDevApiAuthResolver,
+  registerRunsRoutes,
+  type ApiAuthResolver,
+} from "./routes/runs.js";
+import { registerWebhookRoutes } from "./routes/webhooks.js";
+import {
   createInMemoryWakeupBus,
   registerWorkerRpcRoutes,
   type WakeupBus,
@@ -15,6 +21,7 @@ export interface ControlPlaneServerDeps {
   config: ControlPlaneConfig;
   apiPool?: pg.Pool;
   verifyWorker?: WorkerAuthVerifier;
+  resolvePrincipal?: ApiAuthResolver;
   wakeupBus?: WakeupBus;
   metrics?: ChronographMetrics;
 }
@@ -27,6 +34,7 @@ export async function buildControlPlaneServer(
   const metrics = deps.metrics ?? createChronographMetrics();
   const wakeupBus = deps.wakeupBus ?? createInMemoryWakeupBus();
   const verifyWorker = deps.verifyWorker ?? createDevWorkerAuthVerifier(deps.config);
+  const resolvePrincipal = deps.resolvePrincipal ?? createDevApiAuthResolver(deps.config);
 
   const app = Fastify({
     logger: { level: deps.config.LOG_LEVEL },
@@ -34,6 +42,8 @@ export async function buildControlPlaneServer(
 
   registerHealthRoutes(app, { apiPool, metrics });
   registerWorkerRpcRoutes(app, { apiPool, verifyWorker, wakeupBus, metrics });
+  registerWebhookRoutes(app, { apiPool, wakeupBus, metrics });
+  registerRunsRoutes(app, { apiPool, wakeupBus, resolvePrincipal });
 
   if (ownsPool) {
     app.addHook("onClose", async () => {
