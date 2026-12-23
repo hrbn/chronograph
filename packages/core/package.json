@@ -1,6 +1,7 @@
 {
   "name": "@chronograph/core",
   "version": "0.1.0",
+  "description": "Deterministic workflow replay engine, command context, and run diffing utilities",
   "private": true,
   "type": "module",
   "files": ["dist"],

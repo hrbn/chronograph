@@ -1,0 +1,43 @@
+{
+  "$schema": "https://typedoc.org/schema.json",
+  "name": "Chronograph API Reference",
+  "entryPointStrategy": "packages",
+  "entryPoints": [
+    "packages/sdk",
+    "packages/core",
+    "packages/protocol",
+    "packages/worker"
+  ],
+  "packageOptions": {
+    "excludePrivate": true,
+    "excludeInternal": true,
+    "excludeExternals": true,
+    "gitRevision": "main",
+    "sort": ["source-order"],
+    "validation": {
+      "notExported": true,
+      "invalidLink": true,
+      "notDocumented": false
+    }
+  },
+  "out": "docs/api",
+  "plugin": ["typedoc-plugin-markdown"],
+  "readme": "none",
+  "entryFileName": "README",
+  "excludeScopesInPaths": true,
+  "includeVersion": true,
+  "cleanOutputDir": true,
+  "hideBreadcrumbs": false,
+  "indexFormat": "table",
+  "parametersFormat": "table",
+  "interfacePropertiesFormat": "table",
+  "classPropertiesFormat": "table",
+  "enumMembersFormat": "table",
+  "useCodeBlocks": true,
+  "sort": ["source-order"],
+  "validation": {
+    "notExported": false,
+    "invalidLink": true,
+    "notDocumented": false
+  }
+}

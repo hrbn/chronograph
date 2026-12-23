@@ -1,6 +1,7 @@
 {
   "name": "@chronograph/protocol",
   "version": "0.1.0",
+  "description": "Wire schemas, payload codecs, workflow/event types, errors, and OpenTelemetry/Prometheus telemetry",
   "private": true,
   "type": "module",
   "files": ["dist"],

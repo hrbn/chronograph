@@ -1,6 +1,7 @@
 {
   "name": "@chronograph/sdk",
   "version": "0.1.0",
+  "description": "Strongly typed workflow and activity SDK plus PostgreSQL transactional ingress helpers",
   "private": true,
   "type": "module",
   "files": ["dist"],
