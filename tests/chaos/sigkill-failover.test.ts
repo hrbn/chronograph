@@ -1,7 +1,8 @@
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type pg from "pg";
 import { createPgPool, runMigrations } from "@chronograph/db";
@@ -9,12 +10,17 @@ import { createPgPool, runMigrations } from "@chronograph/db";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "../..");
 
-function docker(args: string[]): string {
-  return execFileSync("docker", args, {
+const execFileAsync = promisify(execFile);
+
+// Async on purpose: a synchronous `docker build` blocks the Vitest worker's event loop for
+// over 60 s, and Vitest then reports `Timeout calling "onTaskUpdate"` even when tests pass.
+async function docker(args: string[]): Promise<string> {
+  const { stdout } = await execFileAsync("docker", args, {
     cwd: REPO_ROOT,
     encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-  }).trim();
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  return stdout.trim();
 }
 
 async function waitForHttpOk(url: string, timeoutMs = 30_000): Promise<void> {
@@ -70,9 +76,9 @@ describe("Docker SIGKILL Failover Chaos Suite (100 concurrent workflows)", () =>
   const schedulerContainers: string[] = [];
   const workerContainers: string[] = [];
 
-  function spawnScheduler(index: number): string {
+  async function spawnScheduler(index: number): Promise<string> {
     const name = `chronograph-chaos-sched-${suffix}-${index}`;
-    docker([
+    await docker([
       "run",
       "-d",
       "--name",
@@ -93,9 +99,9 @@ describe("Docker SIGKILL Failover Chaos Suite (100 concurrent workflows)", () =>
     return name;
   }
 
-  function spawnWorker(index: number): string {
+  async function spawnWorker(index: number): Promise<string> {
     const name = `chronograph-chaos-worker-${suffix}-${index}`;
-    docker([
+    await docker([
       "run",
       "-d",
       "--name",
@@ -130,12 +136,12 @@ describe("Docker SIGKILL Failover Chaos Suite (100 concurrent workflows)", () =>
 
   beforeAll(async () => {
     // 1. Build both multi-stage production Dockerfiles
-    docker(["build", "-f", "infra/docker/Dockerfile.control-plane", "-t", cpImage, "."]);
-    docker(["build", "-f", "infra/docker/Dockerfile.worker", "-t", workerImage, "."]);
+    await docker(["build", "-f", "infra/docker/Dockerfile.control-plane", "-t", cpImage, "."]);
+    await docker(["build", "-f", "infra/docker/Dockerfile.worker", "-t", workerImage, "."]);
 
     // 2. Create isolated Docker bridge network & start PostgreSQL 17
-    docker(["network", "create", networkName]);
-    docker([
+    await docker(["network", "create", networkName]);
+    await docker([
       "run",
       "-d",
       "--name",
@@ -154,7 +160,7 @@ describe("Docker SIGKILL Failover Chaos Suite (100 concurrent workflows)", () =>
     ]);
     createdContainers.push(pgName);
 
-    const pgPortLine = docker(["port", pgName, "5432/tcp"]);
+    const pgPortLine = await docker(["port", pgName, "5432/tcp"]);
     const pgPort = pgPortLine.split(":").pop()!;
     const hostPgUri = `postgres://postgres:postgres@127.0.0.1:${pgPort}/chronograph`;
     await waitForPostgres(hostPgUri, 30_000);
@@ -170,7 +176,7 @@ describe("Docker SIGKILL Failover Chaos Suite (100 concurrent workflows)", () =>
     tenantId = tenantRes.rows[0]!.id;
 
     // 3. Start Control Plane container
-    docker([
+    await docker([
       "run",
       "-d",
       "--name",
@@ -197,34 +203,34 @@ describe("Docker SIGKILL Failover Chaos Suite (100 concurrent workflows)", () =>
     ]);
     createdContainers.push(cpName);
 
-    const cpPortLine = docker(["port", cpName, "8080/tcp"]);
+    const cpPortLine = await docker(["port", cpName, "8080/tcp"]);
     const cpPort = cpPortLine.split(":").pop()!;
     controlPlaneUrl = `http://127.0.0.1:${cpPort}`;
     await waitForHttpOk(`${controlPlaneUrl}/readyz`, 30_000);
 
     // 4. Start 2x HA Scheduler containers
-    schedulerContainers.push(spawnScheduler(1), spawnScheduler(2));
+    schedulerContainers.push(await spawnScheduler(1), await spawnScheduler(2));
 
     // 5. Start 3x Demo Worker containers
-    workerContainers.push(spawnWorker(1), spawnWorker(2), spawnWorker(3));
+    workerContainers.push(await spawnWorker(1), await spawnWorker(2), await spawnWorker(3));
   }, 120_000);
 
   afterAll(async () => {
     await adminPool?.end().catch(() => {});
     for (const c of createdContainers) {
       try {
-        docker(["rm", "-f", c]);
+        await docker(["rm", "-f", c]);
       } catch {
         // Already removed or stopped
       }
     }
     try {
-      docker(["network", "rm", networkName]);
+      await docker(["network", "rm", networkName]);
     } catch {
       // Ignore cleanup error
     }
     try {
-      docker(["rmi", "-f", cpImage, workerImage]);
+      await docker(["rmi", "-f", cpImage, workerImage]);
     } catch {
       // Ignore image cleanup error
     }
@@ -275,15 +281,15 @@ describe("Docker SIGKILL Failover Chaos Suite (100 concurrent workflows)", () =>
       if (k === 3 || k === 7) {
         const victimIdx = k % schedulerContainers.length;
         const victim = schedulerContainers[victimIdx]!;
-        docker(["kill", "-s", "SIGKILL", victim]);
+        await docker(["kill", "-s", "SIGKILL", victim]);
         sigkillCount += 1;
-        schedulerContainers[victimIdx] = spawnScheduler(nextSchedIdx++);
+        schedulerContainers[victimIdx] = await spawnScheduler(nextSchedIdx++);
       } else {
         const victimIdx = k % workerContainers.length;
         const victim = workerContainers[victimIdx]!;
-        docker(["kill", "-s", "SIGKILL", victim]);
+        await docker(["kill", "-s", "SIGKILL", victim]);
         sigkillCount += 1;
-        workerContainers[victimIdx] = spawnWorker(nextWorkerIdx++);
+        workerContainers[victimIdx] = await spawnWorker(nextWorkerIdx++);
       }
       await new Promise((r) => setTimeout(r, 450));
     }
@@ -327,11 +333,11 @@ describe("Docker SIGKILL Failover Chaos Suite (100 concurrent workflows)", () =>
       if (leased.rows[0]?.lease_owner) {
         const owner = leased.rows[0].lease_owner;
         try {
-          docker(["kill", "-s", "SIGKILL", owner]);
+          await docker(["kill", "-s", "SIGKILL", owner]);
           killedOwnerAtMs = Date.now();
           sigkillCount += 1;
           const idx = workerContainers.indexOf(owner);
-          if (idx >= 0) workerContainers[idx] = spawnWorker(nextWorkerIdx++);
+          if (idx >= 0) workerContainers[idx] = await spawnWorker(nextWorkerIdx++);
         } catch {
           // Worker may have just exited
         }
@@ -396,7 +402,7 @@ describe("Docker SIGKILL Failover Chaos Suite (100 concurrent workflows)", () =>
       console.error("Final run statuses:", finalStatuses.rows);
       for (const name of [cpName, ...workerContainers.slice(0, 1), ...schedulerContainers.slice(0, 1)]) {
         try {
-          console.error(`--- logs(${name}) ---\n`, docker(["logs", "--tail", "30", name]));
+          console.error(`--- logs(${name}) ---\n`, await docker(["logs", "--tail", "30", name]));
         } catch {
           // ignore
         }
