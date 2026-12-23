@@ -1,6 +1,7 @@
 {
   "name": "@chronograph/worker",
   "version": "0.1.0",
+  "description": "HTTP-only worker runtime, activity runner, and Ed25519 RPC transport",
   "private": true,
   "type": "module",
   "files": ["dist"],

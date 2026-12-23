@@ -1,28 +1,23 @@
-# ADR 004: Decision-Bound WebAuthn Step-Up Challenges in PostgreSQL
+# ADR 004: WebAuthn step-up challenges bound to the approval decision
 
-- **Status:** Accepted
-- **Date:** 2026-12-22
+Status: Accepted
+Date: 2026-12-22
 
 ## Context
 
-High-stakes business workflows (wire disbursements, production deploys, privileged access grants) require verifiable human governance. Standard workflow engines treat human approval as an unopinionated raw signal, leaving authentication, RBAC, tamper-proof payload binding, and replay protection to ad-hoc userland code.
+Workflows that control sensitive actions, such as wire disbursements, production deploys, and grants of privileged access, need human approvals that can be verified. Most workflow engines treat an approval as a raw signal. Teams then have to build authentication, RBAC, payload integrity checks, and replay protection in application code.
 
-A naïve WebAuthn prompt ("authenticate to prove you are logged in") does **not** cryptographically bind *what* the user approved or *which decision* (`APPROVED` vs. `REJECTED`) they signed — an attacker or proxy could swap the decision or mutate the payout payload in transit.
+A basic WebAuthn login prompt proves only who signed in. The signature doesn't cover what the user approved or which decision (`APPROVED` or `REJECTED`) they chose. An attacker or proxy could change the decision or the payout payload in transit.
 
 ## Decision
 
-1. **RFC 8785 Payload & Decision Challenge Binding**:
-   - When an approval gate is requested, the Control Plane computes `payload_digest = SHA-256(canonicalize(payload_json))` using RFC 8785 JSON Canonicalization Scheme (JCS).
-   - `POST /v1/approvals/:id/challenge` requires an explicit `{ decision: "APPROVED" | "REJECTED" }`, checks per-request `tenant_memberships` RBAC (`required_role` or `tenant_admin`), generates a fresh cryptographic nonce, and derives:
-     `challenge = Base64URL(SHA-256(nonce || ":" || approval_id || ":" || run_id || ":" || scheduled_seq || ":" || decision || ":" || hex(payload_digest)))`.
-2. **Single Authoritative PostgreSQL Challenge Store**:
-   - Challenges (120-second TTL) are stored exclusively in `chronograph.webauthn_challenges` rather than Redis, avoiding dual-backend failover routing for low-QPS approvals.
-   - `POST /v1/approvals/:id/decide` atomically consumes the challenge via `DELETE FROM chronograph.webauthn_challenges WHERE id = $1 AND user_id = $2 AND expires_at > now() RETURNING *`, making challenge replay impossible even under concurrent requests.
-3. **W3C Passkey Verification & Self-Verifiable Receipts**:
-   - `@simplewebauthn/server` v13+ verifies signature, RP ID (`localhost`), origin (`http://localhost:8080`), `userVerification: "required"`, and W3C `signCount` semantics (converting PostgreSQL `BIGINT` strings with `Number(...)` so synced passkeys with `signCount = 0 -> 0` succeed while hardware counter rollbacks are rejected).
-   - Inside a single global-lock-order transaction, the Control Plane checks `status = 'PENDING' AND (expires_at IS NULL OR expires_at > now())`, updates `webauthn_credentials` with optimistic concurrency (`WHERE id = $1 AND sign_count = $stored`), cancels the paired expiry timer, and records `APPROVAL_RESOLVED` containing the full self-verifiable `WebAuthnReceipt` (`nonce`, `approvalId`, `runId`, `scheduledSeq`, `decision`, `payloadDigest`, `credentialId`, `publicKeyBase64Url`, `authenticatorData`, `clientDataJSON`, `signature`, `signCount`).
+1. Every approval challenge is bound to the canonical payload and the chosen decision. When a workflow creates an approval gate, the control plane computes `payload_digest = SHA-256(canonicalize(payload_json))` with the RFC 8785 JSON Canonicalization Scheme (JCS). A call to `POST /v1/approvals/:id/challenge` must include `{ decision: "APPROVED" | "REJECTED" }`. On each call the endpoint checks `tenant_memberships` RBAC (`required_role` or `tenant_admin`), generates a new cryptographic nonce, and derives `challenge = Base64URL(SHA-256(nonce || ":" || approval_id || ":" || run_id || ":" || scheduled_seq || ":" || decision || ":" || hex(payload_digest)))`.
+2. Challenges are stored only in `chronograph.webauthn_challenges` in PostgreSQL, with a 120-second TTL. Approval traffic has low QPS, and keeping challenges out of Redis avoids extra failover routing. `POST /v1/approvals/:id/decide` consumes a challenge atomically with `DELETE FROM chronograph.webauthn_challenges WHERE id = $1 AND user_id = $2 AND expires_at > now() RETURNING *`, so concurrent requests can't replay the same challenge.
+3. `@simplewebauthn/server` v13+ verifies the signature, the RP ID (`localhost`), the origin (`http://localhost:8080`), `userVerification: "required"`, and the W3C `signCount` rules. The control plane converts PostgreSQL `BIGINT` strings with `Number(...)` before this check. With that conversion, a synced passkey that keeps `signCount` at 0 passes, and a hardware key whose counter goes backward fails.
+4. The control plane then runs one transaction that follows the global lock order from ADR 002. It checks `status = 'PENDING' AND (expires_at IS NULL OR expires_at > now())`, updates `webauthn_credentials` with optimistic concurrency (`WHERE id = $1 AND sign_count = $stored`), and cancels the paired expiry timer. It then records `APPROVAL_RESOLVED` with a `WebAuthnReceipt` that contains everything needed to verify it, namely `nonce`, `approvalId`, `runId`, `scheduledSeq`, `decision`, `payloadDigest`, `credentialId`, `publicKeyBase64Url`, `authenticatorData`, `clientDataJSON`, `signature`, and `signCount`.
 
 ## Consequences
 
-- **Pros**: Tampering with either the payout payload or the approval decision invalidates the Passkey signature; every approval leaves a portable, cryptographically auditable receipt inside the append-only event log; works with both hardware security keys and synced passkeys (plus Chrome DevTools Virtual Authenticator).
-- **Cons**: Requires the Console SPA and API to share a W3C WebAuthn Secure Context origin (`http://localhost:8080` or HTTPS), satisfied by serving the Vite SPA directly from Fastify via `@fastify/static`.
+A change to either the payout payload or the approval decision invalidates the passkey signature. Each approval leaves a portable receipt in the append-only event log, and anyone can check that receipt cryptographically. Hardware security keys, synced passkeys, and the Chrome DevTools Virtual Authenticator all work.
+
+The Console SPA and the API must share one origin that is a W3C WebAuthn Secure Context (`http://localhost:8080` or HTTPS). Fastify meets this requirement by serving the Vite SPA through `@fastify/static`.

@@ -22,6 +22,15 @@ jobs:
       - run: pnpm build
       - run: pnpm typecheck
       - run: pnpm lint
+      - run: pnpm docs:check
+      - name: Check docs/api is up to date
+        run: |
+          pnpm docs:generate
+          if [ -n "$(git status --porcelain -- docs/api)" ]; then
+            git status --short -- docs/api
+            echo "::error::docs/api is out of date. Run 'pnpm docs:generate' and commit the result."
+            exit 1
+          fi
       - run: pnpm test:coverage:core
 
   integration:

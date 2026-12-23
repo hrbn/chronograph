@@ -1,23 +1,24 @@
-# ADR 002: PostgreSQL `SKIP LOCKED` & Monotonic Fencing Over a Separate Message Broker
+# ADR 002: PostgreSQL `SKIP LOCKED` and monotonic fencing over a message broker
 
-- **Status:** Accepted
-- **Date:** 2026-12-22
+Status: Accepted
+Date: 2026-12-22
 
 ## Context
 
-Separating event-history persistence (PostgreSQL) from task dispatch (Kafka, SQS, RabbitMQ, or Temporal's Matching service) introduces dual-write failure modes between appending a workflow event and publishing the corresponding task message. Teams must maintain transactional outbox relays and reconcile lost or duplicate broker deliveries.
+Storing event history in PostgreSQL and dispatching tasks through a separate system (Kafka, SQS, RabbitMQ, or Temporal's Matching service) creates a dual-write problem. The event append and the task publish can't commit atomically, so teams run transactional outbox relays and reconcile broker deliveries that were lost or duplicated.
 
-Additionally, long-running workers can experience GC pauses, network partitions, or abrupt `SIGKILL` crashes while holding a task lease. When another worker reclaims the expired task, the original "zombie" worker may wake up and attempt to commit a duplicate completion.
+A worker that holds a task lease can stall in a GC pause, lose its network connection, or die from `SIGKILL`. Once the lease expires, another worker claims the task. A stalled worker can then resume and try to commit a duplicate completion.
 
 ## Decision
 
-1. **PostgreSQL 17 Active-Only `task_queue`**: Workflow turns (`WORKFLOW_TURN`) and activities (`ACTIVITY`) are enqueued in the **exact same ACID transaction** that appends `WORKFLOW_STARTED`, `ACTIVITY_SCHEDULED`, `ACTIVITY_COMPLETED`, `TIMER_FIRED`, or `APPROVAL_RESOLVED` to `workflow_events`.
-2. **Lease Claiming & Immediate Deletion**: Workers claim tasks via `SELECT ... FOR UPDATE SKIP LOCKED` over a leading-tenant partial index `(tenant_id, namespace, queue_name, queue_mode, task_type, available_at, id) WHERE status = 'PENDING'`. Completed rows are deleted immediately inside the completion transaction; exhausted rows move atomically to `dead_letter_tasks`. Per-table aggressive autovacuum (`autovacuum_vacuum_scale_factor = 0.02`, `autovacuum_analyze_scale_factor = 0.01`) bounds MVCC dead-tuple bloat.
-3. **Monotonic `fence_token` Fencing**: Every claim increments `fence_token = fence_token + 1` and `attempt = attempt + 1`. Heartbeats, completions, failures, and `SIGTERM` releases are guarded by `WHERE id = $1 AND fence_token = $2 AND status = 'LEASED'`. Stale zombie commits receive `409 Conflict` (aborting `ActivityContext.signal`) and never produce duplicate events.
-4. **Global 6-Table Lock Order**: Every mutating transaction (worker commits, approvals, cancels, and two-phase scheduler sweepers) acquires row locks strictly in order: `workflow_runs (ORDER BY id ASC)` -> `approval_requests` -> `timers` -> `pending_signals` -> `task_queue/dead_letter_tasks` -> `workflow_events`, eliminating `40P01` deadlocks.
-5. **Ephemeral Redis for Wake-Ups Only**: Redis (`ioredis`) provides low-latency worker wake-ups and SSE fan-out, but holds zero durable state. When Redis is unavailable, `/readyz` remains `200`, `chronograph_redis_degraded` flips to `1`, and worker long-polls fall back cleanly to 1-second PostgreSQL polling.
+1. Active tasks are rows in a PostgreSQL 17 `task_queue` table. Each `WORKFLOW_TURN` and `ACTIVITY` task is inserted in the same ACID transaction that appends `WORKFLOW_STARTED`, `ACTIVITY_SCHEDULED`, `ACTIVITY_COMPLETED`, `TIMER_FIRED`, or `APPROVAL_RESOLVED` to `workflow_events`.
+2. Workers claim tasks with `SELECT ... FOR UPDATE SKIP LOCKED`. The query uses a partial index on `(tenant_id, namespace, queue_name, queue_mode, task_type, available_at, id) WHERE status = 'PENDING'`, with `tenant_id` as the leading column. The completion transaction deletes the finished row. A task that runs out of retries moves to `dead_letter_tasks` in one atomic step. Per-table autovacuum settings (`autovacuum_vacuum_scale_factor = 0.02`, `autovacuum_analyze_scale_factor = 0.01`) keep bloat from MVCC dead tuples low.
+3. Each claim runs `fence_token = fence_token + 1` and `attempt = attempt + 1`. Heartbeats, completions, failures, and `SIGTERM` releases all filter on `WHERE id = $1 AND fence_token = $2 AND status = 'LEASED'`. A worker with a stale fence token gets `409 Conflict`, aborts `ActivityContext.signal`, and writes no duplicate events.
+4. Every transaction that changes state takes row locks across 6 tables in the same order. The order is `workflow_runs` (`ORDER BY id ASC`), then `approval_requests`, `timers`, `pending_signals`, `task_queue` and `dead_letter_tasks`, and last `workflow_events`. This applies to worker commits, approvals, cancels, and the scheduler sweepers, which run in 2 phases. The fixed order prevents `40P01` deadlocks.
+5. Redis (`ioredis`) holds no durable state. It only wakes workers and fans out SSE events. If Redis is down, `/readyz` still returns `200`, `chronograph_redis_degraded` changes to `1`, and worker long-polls fall back to polling PostgreSQL once per second.
 
 ## Consequences
 
-- **Pros**: Zero dual-write bugs between history and task dispatch, strict at-least-once execution with zero duplicate history commits, minimal infrastructure footprint, and deterministic recovery verified under Docker `SIGKILL` chaos tests.
-- **Cons**: Throughput is bounded by a single PostgreSQL primary's WAL group-commit and index contention ceiling (hundreds to low thousands of transitions/sec, quantified in [benchmarks.md](../benchmarks.md)). Workloads requiring tens of thousands of transitions/sec should adopt a horizontally sharded engine such as Temporal.
+The history append and the task insert commit together, so they can't disagree. Tasks run at least once, and history never receives a duplicate commit. The deployment needs little infrastructure. Docker chaos tests that send `SIGKILL` verify crash recovery.
+
+Throughput is limited by WAL group commit and index contention on a single PostgreSQL primary. [benchmarks.md](../benchmarks.md) measures this limit at hundreds to low thousands of transitions per second. A horizontally sharded engine such as Temporal is a better fit for workloads that need tens of thousands per second.
