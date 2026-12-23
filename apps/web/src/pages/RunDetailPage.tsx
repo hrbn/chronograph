@@ -3,9 +3,15 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { WORKFLOW_EVENT_TYPES, type WorkflowEvent } from "@chronograph/protocol";
 import { api } from "../api/client";
+import { CopyButton } from "../components/CopyButton";
 import { DiffViewer } from "../components/DiffViewer";
 import { ForkModal } from "../components/ForkModal";
 import { TimeTravelScrubber } from "../components/TimeTravelScrubber";
+import {
+  formatRunStatus,
+  middleTruncate,
+  runStatusBadgeClass,
+} from "../lib/format";
 
 export function RunDetailPage() {
   const { runId } = useParams({ from: "/runs/$runId" });
@@ -135,23 +141,13 @@ export function RunDetailPage() {
               <h2 className="card-title mono">{run.workflowName}</h2>
               {run.isShadow ? (
                 <span className="badge badge-shadow">
-                  SHADOW FORK (from seq #{run.forkedFromSeq})
+                  Shadow Fork (from seq #{run.forkedFromSeq})
                 </span>
               ) : (
-                <span className="badge badge-live">LIVE</span>
+                <span className="badge badge-live">Live</span>
               )}
-              <span
-                className={`badge ${
-                  run.status === "COMPLETED"
-                    ? "badge-completed"
-                    : run.status === "FAILED" || run.status === "QUARANTINED_NONDETERMINISM"
-                      ? "badge-failed"
-                      : run.status === "SUSPENDED"
-                        ? "badge-suspended"
-                        : "badge-live"
-                }`}
-              >
-                {run.status}
+              <span className={`badge ${runStatusBadgeClass(run.status)}`}>
+                {formatRunStatus(run.status)}
               </span>
             </div>
 
@@ -179,10 +175,18 @@ export function RunDetailPage() {
             </div>
           </div>
 
-          <div className="row muted mono" style={{ fontSize: 12 }}>
-            <span>runId={run.id}</span>
+          <div className="row muted mono" style={{ fontSize: 12, gap: 8 }}>
+            <span className="row" style={{ gap: 4 }}>
+              <span title={run.id}>runId={middleTruncate(run.id)}</span>
+              <CopyButton value={run.id} label="Copy run ID" />
+            </span>
             <span>·</span>
-            <span>workflowId={run.workflowId}</span>
+            <span className="row" style={{ gap: 4 }}>
+              <span title={run.workflowId}>
+                workflowId={run.workflowId.length > 34 ? middleTruncate(run.workflowId, 14, 6) : run.workflowId}
+              </span>
+              <CopyButton value={run.workflowId} label="Copy workflow ID" />
+            </span>
             <span>·</span>
             <span>queue={run.queueName}</span>
             <span>·</span>

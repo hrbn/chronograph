@@ -4,6 +4,8 @@ import { Link } from "@tanstack/react-router";
 import type { ApprovalDecision } from "@chronograph/protocol";
 import { api, type ApprovalItem } from "../api/client";
 import { ApprovalReceiptCard } from "../components/ApprovalReceiptCard";
+import { CopyButton } from "../components/CopyButton";
+import { formatApprovalStatus, middleTruncate } from "../lib/format";
 
 export function ApprovalsPage() {
   const qc = useQueryClient();
@@ -40,7 +42,9 @@ export function ApprovalsPage() {
       }),
     onSuccess: (res) => {
       setErrorBanner(null);
-      setStatusBanner(`Approval recorded: ${res.decision}${res.receipt ? " (WebAuthn receipt signed)" : ""}`);
+      setStatusBanner(
+        `Approval recorded: ${formatApprovalStatus(res.decision)}${res.receipt ? " (WebAuthn receipt signed)" : ""}`,
+      );
       void qc.invalidateQueries({ queryKey: ["approvals"] });
     },
     onError: (err) => {
@@ -68,10 +72,10 @@ export function ApprovalsPage() {
               value={statusFilter}
               onChange={(e) => setStatusFilter(e.target.value)}
             >
-              <option value="PENDING">PENDING</option>
-              <option value="APPROVED">APPROVED</option>
-              <option value="REJECTED">REJECTED</option>
-              <option value="EXPIRED">EXPIRED</option>
+              <option value="PENDING">Pending</option>
+              <option value="APPROVED">Approved</option>
+              <option value="REJECTED">Rejected</option>
+              <option value="EXPIRED">Expired</option>
               <option value="">All</option>
             </select>
             <button
@@ -101,7 +105,8 @@ export function ApprovalsPage() {
 
       {approvalsQuery.data?.approvals.length === 0 && (
         <div className="card muted" style={{ textAlign: "center", padding: 28 }}>
-          No {statusFilter || ""} approval requests in the live inbox.
+          No {statusFilter ? `${formatApprovalStatus(statusFilter).toLowerCase()} ` : ""}approval
+          requests in the live inbox.
         </div>
       )}
 
@@ -117,11 +122,13 @@ export function ApprovalsPage() {
                   appr.status === "PENDING"
                     ? "badge-pending"
                     : appr.status === "APPROVED"
-                      ? "badge-live"
-                      : "badge-failed"
+                      ? "badge-success"
+                      : appr.status === "EXPIRED"
+                        ? "badge-neutral"
+                        : "badge-failed"
                 }`}
               >
-                {appr.status}
+                {formatApprovalStatus(appr.status)}
               </span>
               <span className="badge badge-neutral">role: {appr.requiredRole}</span>
               {appr.requirePasskey && <span className="badge badge-shadow">Passkey Required</span>}
@@ -133,8 +140,11 @@ export function ApprovalsPage() {
 
           <pre className="code-block">{JSON.stringify(appr.payload, null, 2)}</pre>
 
-          <div className="muted mono" style={{ fontSize: 12 }}>
-            RFC 8785 Payload SHA-256: {appr.payloadDigestHex}
+          <div className="row muted mono" style={{ fontSize: 12, gap: 6 }}>
+            <span title={appr.payloadDigestHex}>
+              RFC 8785 Payload SHA-256: {middleTruncate(appr.payloadDigestHex, 14, 10)}
+            </span>
+            <CopyButton value={appr.payloadDigestHex} label="Copy payload SHA-256" />
           </div>
 
           {appr.status === "PENDING" ? (
