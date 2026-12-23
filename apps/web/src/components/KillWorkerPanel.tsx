@@ -1,9 +1,12 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api/client";
+import { formatTitleWord, middleTruncate } from "../lib/format";
+import { CopyButton } from "./CopyButton";
 
 export function KillWorkerPanel() {
   const qc = useQueryClient();
+  const [confirmTaskId, setConfirmTaskId] = useState<string | null>(null);
   const [killedInfo, setKilledInfo] = useState<{
     taskId: string;
     killedAtMs: number;
@@ -24,6 +27,7 @@ export function KillWorkerPanel() {
     mutationFn: (taskId: string) => api.killDemoWorker(taskId),
     onSuccess: (res) => {
       const now = Date.now();
+      setConfirmTaskId(null);
       setNowMs(now);
       setKilledInfo({
         taskId: res.taskId,
@@ -54,14 +58,15 @@ export function KillWorkerPanel() {
     <div className="card stack">
       <div className="card-header" style={{ marginBottom: 0 }}>
         <div>
-          <h3 className="card-title">Live Chaos: Kill ECS Worker</h3>
-          <div className="muted" style={{ fontSize: 12 }}>
-            Force-stop an active worker task via Floci ECS <code>StopTask</code> and observe live
-            ECS replacement + lease handoff.
-          </div>
+          <h3 className="card-title">ECS Workers</h3>
+          {data?.serviceName && (
+            <div className="muted" style={{ fontSize: 12 }}>
+              Service <code className="mono">{data.serviceName}</code>
+            </div>
+          )}
         </div>
         {data?.enabled ? (
-          <span className="badge badge-live">ECS Connected</span>
+          <span className="badge badge-success">ECS Connected</span>
         ) : (
           <span className="badge badge-neutral">Disabled</span>
         )}
@@ -71,12 +76,19 @@ export function KillWorkerPanel() {
       {error && <div className="banner banner-danger">{String(error)}</div>}
 
       {killedInfo && (
-        <div className="banner banner-info">
-          Sent ECS <code>StopTask</code> to <code className="mono">{killedInfo.taskId}</code> (
-          <span className="mono">{elapsedSec}s</span> ago).{" "}
+        <div className="banner banner-info" style={{ marginBottom: 0 }}>
+          Sent ECS <code>StopTask</code> to{" "}
+          <code className="mono" title={killedInfo.taskId}>
+            {middleTruncate(killedInfo.taskId)}
+          </code>{" "}
+          (<span className="mono">{elapsedSec}s</span> ago).{" "}
           {replacementTask ? (
             <strong>
-              Replacement worker <code className="mono">{replacementTask.taskId}</code> is RUNNING.
+              Replacement worker{" "}
+              <code className="mono" title={replacementTask.taskId}>
+                {middleTruncate(replacementTask.taskId)}
+              </code>{" "}
+              is running.
             </strong>
           ) : stoppedDisappeared ? (
             <strong>
@@ -94,32 +106,71 @@ export function KillWorkerPanel() {
 
       {data?.enabled && data.workers.length > 0 && (
         <div className="worker-list">
-          {data.workers.map((w) => (
-            <div key={w.taskArn} className="row worker-row">
-              <div>
-                <div className="mono" style={{ fontWeight: 600 }}>
-                  {w.taskId}
+          {data.workers.map((w) => {
+            const isConfirming = confirmTaskId === w.taskId;
+            return (
+              <div key={w.taskArn} className="row worker-row">
+                <div>
+                  <div className="row" style={{ gap: 6 }}>
+                    <span className="mono" style={{ fontWeight: 600 }} title={w.taskId}>
+                      {middleTruncate(w.taskId)}
+                    </span>
+                    <CopyButton value={w.taskId} label="Copy task ID" />
+                    <span
+                      className={`badge ${
+                        w.lastStatus.toUpperCase() === "RUNNING"
+                          ? "badge-success"
+                          : "badge-neutral"
+                      }`}
+                    >
+                      {formatTitleWord(w.lastStatus)}
+                    </span>
+                  </div>
+                  <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
+                    {w.containerName} · active leases:{" "}
+                    <strong className="mono">{w.activeLeaseCount}</strong>
+                  </div>
                 </div>
-                <div className="muted" style={{ fontSize: 12 }}>
-                  {w.containerName} · {w.lastStatus} · active leases:{" "}
-                  <strong className="mono">{w.activeLeaseCount}</strong>
-                </div>
+
+                {isConfirming ? (
+                  <div className="row" style={{ gap: 6 }}>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={killMutation.isPending}
+                      onClick={() => setConfirmTaskId(null)}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-danger-solid"
+                      disabled={killMutation.isPending}
+                      onClick={() => killMutation.mutate(w.taskId)}
+                    >
+                      {killMutation.isPending ? "Stopping…" : "Confirm Kill"}
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn btn-danger"
+                    disabled={killMutation.isPending}
+                    onClick={() => setConfirmTaskId(w.taskId)}
+                  >
+                    Kill Worker
+                  </button>
+                )}
               </div>
-              <button
-                type="button"
-                className="btn btn-danger"
-                disabled={killMutation.isPending}
-                onClick={() => killMutation.mutate(w.taskId)}
-              >
-                Kill Worker
-              </button>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
 
       {killMutation.isError && (
-        <div className="banner banner-danger">{String(killMutation.error)}</div>
+        <div className="banner banner-danger" style={{ marginBottom: 0 }}>
+          {String(killMutation.error)}
+        </div>
       )}
     </div>
   );

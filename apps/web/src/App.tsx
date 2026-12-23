@@ -12,6 +12,7 @@ import { api } from "./api/client";
 import { ApprovalsPage } from "./pages/ApprovalsPage";
 import { RunDetailPage } from "./pages/RunDetailPage";
 import { RunsPage } from "./pages/RunsPage";
+import { WorkersPage } from "./pages/WorkersPage";
 
 function LoginGate({ onLoggedIn }: { onLoggedIn: () => void }) {
   const [email, setEmail] = useState("admin@demo.local");
@@ -58,7 +59,7 @@ function LoginGate({ onLoggedIn }: { onLoggedIn: () => void }) {
         </a>
 
         <div className="muted" style={{ textAlign: "center", fontSize: 12 }}>
-          — or sign in directly (Floci Cognito USER_PASSWORD_AUTH) —
+          — or sign in directly (Floci Cognito direct sign-in) —
         </div>
 
         <form className="stack" onSubmit={(e) => void handlePasswordLogin(e)}>
@@ -224,6 +225,15 @@ function RootLayout() {
     queryFn: () => api.getMe(),
   });
 
+  const isAuthenticated = Boolean(meQuery.data?.authenticated);
+
+  const pendingApprovalsQuery = useQuery({
+    queryKey: ["approvals", "PENDING"],
+    queryFn: () => api.listApprovals({ status: "PENDING" }),
+    enabled: isAuthenticated,
+    refetchInterval: 5_000,
+  });
+
   if (meQuery.isLoading) {
     return <div className="main-container muted">Connecting to Chronograph Control Plane…</div>;
   }
@@ -239,6 +249,7 @@ function RootLayout() {
   }
 
   const me = meQuery.data;
+  const pendingApprovalCount = pendingApprovalsQuery.data?.approvals.length ?? 0;
 
   return (
     <div className="app-shell">
@@ -248,21 +259,36 @@ function RootLayout() {
             <span className="brand-dot" />
             <span>Chronograph</span>
           </Link>
-          <nav className="nav-links">
+          <nav className="nav-links" aria-label="Primary navigation">
             <Link
               to="/"
               className="nav-link"
               activeProps={{ className: "nav-link active" }}
               activeOptions={{ exact: true }}
             >
-              Runs & Chaos
+              Run Explorer
             </Link>
             <Link
               to="/approvals"
               className="nav-link"
               activeProps={{ className: "nav-link active" }}
             >
-              Approval Inbox
+              <span>Approval Inbox</span>
+              {pendingApprovalCount > 0 && (
+                <span
+                  className="nav-badge nav-badge-warn"
+                  aria-label={`${pendingApprovalCount} pending`}
+                >
+                  {pendingApprovalCount}
+                </span>
+              )}
+            </Link>
+            <Link
+              to="/workers"
+              className="nav-link"
+              activeProps={{ className: "nav-link active" }}
+            >
+              Workers
             </Link>
           </nav>
         </div>
@@ -306,7 +332,13 @@ const approvalsRoute = createRoute({
   component: ApprovalsPage,
 });
 
-const routeTree = rootRoute.addChildren([indexRoute, runDetailRoute, approvalsRoute]);
+const workersRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/workers",
+  component: WorkersPage,
+});
+
+const routeTree = rootRoute.addChildren([indexRoute, runDetailRoute, approvalsRoute, workersRoute]);
 
 const router = createRouter({ routeTree });
 
