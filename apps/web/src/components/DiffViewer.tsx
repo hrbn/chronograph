@@ -69,7 +69,7 @@ export function DiffViewer({
             {entry.status !== "MATCH" && (
               <div className="grid-2">
                 <div>
-                  <div className="muted" style={{ fontSize: 11, marginBottom: 4 }}>
+                  <div className="muted" style={{ fontSize: 12, marginBottom: 4 }}>
                     Original (seq #{entry.leftEvent?.seq ?? "—"})
                   </div>
                   <pre className="code-block">
@@ -79,7 +79,7 @@ export function DiffViewer({
                   </pre>
                 </div>
                 <div>
-                  <div className="muted" style={{ fontSize: 11, marginBottom: 4 }}>
+                  <div className="muted" style={{ fontSize: 12, marginBottom: 4 }}>
                     Fork (seq #{entry.rightEvent?.seq ?? "—"})
                   </div>
                   <pre className="code-block">
