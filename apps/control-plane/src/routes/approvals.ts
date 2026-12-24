@@ -52,6 +52,27 @@ export interface ApprovalRoutesDeps {
 }
 
 export function registerApprovalRoutes(app: FastifyInstance, deps: ApprovalRoutesDeps): void {
+  const requireHumanPrincipal = async (
+    req: Parameters<typeof enforcePrincipal>[1],
+    reply: Parameters<typeof enforcePrincipal>[2],
+  ): Promise<(AuthenticatedPrincipal & { userId: string; email: string }) | null> => {
+    const principal = await enforcePrincipal(deps.resolvePrincipal, req, reply);
+    if (!principal) return null;
+    if (
+      principal.authMethod === "api_key" ||
+      principal.authMethod === "oauth2" ||
+      !principal.userId ||
+      !principal.email
+    ) {
+      deps.metrics.authFailuresTotal.inc({ status: "403", error_class: "HUMAN_SESSION_REQUIRED" });
+      await reply.code(403).send({
+        error: "Human interactive session is required for WebAuthn and approval decisions",
+      });
+      return null;
+    }
+    return principal as AuthenticatedPrincipal & { userId: string; email: string };
+  };
+
   const loadPendingAuthorizedApproval = async (
     client: pg.PoolClient,
     approvalId: string,
@@ -69,9 +90,9 @@ export function registerApprovalRoutes(app: FastifyInstance, deps: ApprovalRoute
     }
     return { kind: "READY" as const, approval };
   };
-  // 1. Passkey registration options (any authenticated tenant member)
+  // 1. Passkey registration options (human interactive session required)
   app.post("/v1/auth/webauthn/register/options", async (req, reply) => {
-    const principal = await enforcePrincipal(deps.resolvePrincipal, req, reply);
+    const principal = await requireHumanPrincipal(req, reply);
     if (!principal) return;
 
     const result = await withTenantTx(deps.apiPool, principal.tenantId, async (c) => {
@@ -96,9 +117,9 @@ export function registerApprovalRoutes(app: FastifyInstance, deps: ApprovalRoute
     return result;
   });
 
-  // 2. Passkey registration verify
+  // 2. Passkey registration verify (human interactive session required)
   app.post("/v1/auth/webauthn/register/verify", async (req, reply) => {
-    const principal = await enforcePrincipal(deps.resolvePrincipal, req, reply);
+    const principal = await requireHumanPrincipal(req, reply);
     if (!principal) return;
 
     const parsed = RegisterVerifyBodySchema.safeParse(req.body);
@@ -193,7 +214,7 @@ export function registerApprovalRoutes(app: FastifyInstance, deps: ApprovalRoute
 
   // 5. Issue decision-bound WebAuthn step-up challenge (120s PostgreSQL challenge row)
   app.post<{ Params: { id: string } }>("/v1/approvals/:id/challenge", async (req, reply) => {
-    const principal = await enforcePrincipal(deps.resolvePrincipal, req, reply);
+    const principal = await requireHumanPrincipal(req, reply);
     if (!principal) return;
     if (!isUuid(req.params.id)) {
       return reply.code(400).send({ error: "Invalid approval ID format" });
@@ -262,9 +283,9 @@ export function registerApprovalRoutes(app: FastifyInstance, deps: ApprovalRoute
     };
   });
 
-  // 6. Decide approval (enforces required_role + Passkey assertion for both APPROVED and REJECTED)
+  // 6. Decide approval (human interactive session required; enforces required_role + Passkey)
   app.post<{ Params: { id: string } }>("/v1/approvals/:id/decide", async (req, reply) => {
-    const principal = await enforcePrincipal(deps.resolvePrincipal, req, reply);
+    const principal = await requireHumanPrincipal(req, reply);
     if (!principal) return;
     if (!isUuid(req.params.id)) {
       return reply.code(400).send({ error: "Invalid approval ID format" });

@@ -22,10 +22,11 @@ describe("Control Plane Worker RPC + ChronographWorker end-to-end (Phase 1)", ()
     const baseConn = container.getConnectionUri();
     adminPool = createPgPool(baseConn, 5);
     await runMigrations(adminPool);
+    await adminPool.query("ALTER ROLE chronograph_api WITH LOGIN PASSWORD 'api_test_pass'");
 
     const apiConn = new URL(baseConn);
     apiConn.username = "chronograph_api";
-    apiConn.password = "chronograph_api_dev";
+    apiConn.password = "api_test_pass";
     apiPool = createPgPool(apiConn.toString(), 15);
 
     const t = await adminPool.query<{ id: string }>(
