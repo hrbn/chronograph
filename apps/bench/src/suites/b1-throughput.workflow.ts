@@ -1,4 +1,4 @@
-import { defineActivity, defineWorkflow } from "@chronograph/sdk";
+import { defineActivity, defineWorkflow } from "@hrbn/chronograph-sdk";
 import { z } from "zod";
 
 export const benchHttpStepActivity = defineActivity({

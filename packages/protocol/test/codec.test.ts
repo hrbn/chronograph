@@ -21,7 +21,7 @@ import {
 } from "../src/index.js";
 import { createChronographMetrics } from "../src/telemetry/index.js";
 
-describe("@chronograph/protocol codec & telemetry", () => {
+describe("@hrbn/chronograph-protocol codec & telemetry", () => {
   it("round-trips Date, BigInt, Map, Set, and all typed error classes", () => {
     const complex = {
       at: new Date("2026-12-22T00:00:00.000Z"),

@@ -39,45 +39,105 @@ variable "floci_endpoint" {
 variable "floci_external_endpoint" {
   description = "Browser-reachable Floci endpoint URL for OIDC issuer and authorize URLs."
   type        = string
-  default     = "http://localhost:4566"
+  default     = null
 }
 
 variable "floci_internal_endpoint" {
   description = "Container-reachable Floci emulator endpoint URL (e.g. http://172.17.0.2:4566)."
   type        = string
-  default     = "http://host.docker.internal:4566"
+  default     = null
+}
+
+variable "public_origin" {
+  description = "Public HTTPS origin of the Chronograph console & API (e.g. https://chronograph.example.com)."
+  type        = string
+}
+
+variable "webauthn_rp_id" {
+  description = "WebAuthn Relying Party ID matching the public origin host (e.g. chronograph.example.com)."
+  type        = string
 }
 
 variable "control_plane_internal_url" {
   description = "Container-reachable Control Plane HTTP URL for ECS worker services."
   type        = string
-  default     = "http://host.docker.internal:8080"
 }
 
 variable "jaeger_otlp_internal_endpoint" {
-  description = "Container-reachable OTLP gRPC endpoint for Jaeger all-in-one."
+  description = "Container-reachable OTLP gRPC endpoint for tracing backend."
   type        = string
-  default     = "http://host.docker.internal:4317"
+  default     = ""
+}
+
+variable "jaeger_ui_url" {
+  description = "Browser-reachable tracing UI URL for Time-Travel Scrubber links."
+  type        = string
+}
+
+variable "oidc_issuer_external" {
+  description = "Optional external OIDC issuer URL (defaults to Cognito pool issuer when blank)."
+  type        = string
+  default     = ""
+}
+
+variable "oidc_jwks_internal_url" {
+  description = "Optional internal OIDC JWKS URL (defaults to Cognito JWKS URL when blank)."
+  type        = string
+  default     = ""
+}
+
+variable "oidc_authorize_url" {
+  description = "Optional browser-reachable OIDC authorization endpoint URL."
+  type        = string
+  default     = ""
+}
+
+variable "oidc_token_internal_url" {
+  description = "Optional internal OIDC token endpoint URL."
+  type        = string
+  default     = ""
+}
+
+variable "oidc_client_id" {
+  description = "Optional external OIDC client ID (defaults to provisioned Cognito client ID when blank)."
+  type        = string
+  default     = ""
+}
+
+variable "oidc_client_secret" {
+  description = "Optional confidential OIDC client secret for authorization-code exchange."
+  type        = string
+  default     = ""
+  sensitive   = true
+}
+
+variable "oidc_provider_name" {
+  description = "Display name shown on the console SSO button."
+  type        = string
+  default     = "SSO"
+}
+
+variable "cognito_domain_prefix" {
+  description = "Cognito Hosted UI domain prefix for real AWS deployments (required when use_floci=false and explicit oidc_authorize_url/oidc_token_internal_url are not provided)."
+  type        = string
+  default     = ""
 }
 
 variable "db_master_password" {
   description = "Master password for the PostgreSQL 17 RDS instance."
   type        = string
-  default     = "chronograph_master_pass"
   sensitive   = true
 }
 
 variable "db_api_password" {
   description = "Password for the least-privilege chronograph_api PostgreSQL role."
   type        = string
-  default     = "chronograph_api_pass"
   sensitive   = true
 }
 
 variable "db_system_password" {
-  description = "Password for the BYPASSRLS chronograph_system PostgreSQL role."
+  description = "Password for the chronograph_system PostgreSQL role."
   type        = string
-  default     = "chronograph_system_pass"
   sensitive   = true
 }
 
@@ -100,16 +160,49 @@ variable "jaeger_image" {
 }
 
 variable "jwt_active_key_pem" {
-  description = "PKCS8 PEM-encoded Ed25519 private key for signing worker JWTs."
+  description = "PKCS8 PEM-encoded Ed25519 private key for signing worker and OAuth2 JWTs."
   type        = string
   default     = ""
   sensitive   = true
 }
 
 variable "session_secret" {
-  description = "HS256 secret for signing HttpOnly console session cookies."
+  description = "HS256 secret (>=16 chars; 64 hex chars from chronograph-admin keygen recommended) for signing HttpOnly console session cookies."
   type        = string
-  default     = "chronograph-floci-demo-session-secret-0123456789"
+  sensitive   = true
+}
+
+variable "worker_queue_name" {
+  description = "Queue name polled by ECS worker services."
+  type        = string
+  default     = "default"
+}
+
+variable "worker_build_id" {
+  description = "Build ID advertised by ECS worker services."
+  type        = string
+  default     = "v1"
+}
+
+variable "worker_live_client_id" {
+  description = "Provisioned worker client ID for live ECS workers."
+  type        = string
+}
+
+variable "worker_live_client_secret" {
+  description = "Provisioned worker client secret for live ECS workers."
+  type        = string
+  sensitive   = true
+}
+
+variable "worker_shadow_client_id" {
+  description = "Provisioned worker client ID for shadow ECS workers."
+  type        = string
+}
+
+variable "worker_shadow_client_secret" {
+  description = "Provisioned worker client secret for shadow ECS workers."
+  type        = string
   sensitive   = true
 }
 

@@ -11,7 +11,7 @@ import {
   releaseTask,
   withTenantTx,
   type WorkerScope,
-} from "@chronograph/db";
+} from "@hrbn/chronograph-db";
 import {
   ClaimTasksRequestSchema,
   CompleteTaskRequestSchema,
@@ -23,8 +23,8 @@ import {
   ReleaseTaskRequestSchema,
   type CompleteTaskRequest,
   type FailTaskRequest,
-} from "@chronograph/protocol";
-import type { ChronographMetrics } from "@chronograph/protocol/telemetry";
+} from "@hrbn/chronograph-protocol";
+import type { ChronographMetrics } from "@hrbn/chronograph-protocol/telemetry";
 import type { WorkerAuthVerifier, WorkerPrincipal } from "../plugins/worker-auth.js";
 import type { WakeupBus } from "../services/wakeup.js";
 

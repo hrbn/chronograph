@@ -1,6 +1,6 @@
 import type pg from "pg";
-import { sweepUnconsumedSignalsBatch, type WakeupHint } from "@chronograph/db";
-import type { ChronographMetrics } from "@chronograph/protocol/telemetry";
+import { sweepUnconsumedSignalsBatch, type WakeupHint } from "@hrbn/chronograph-db";
+import type { ChronographMetrics } from "@hrbn/chronograph-protocol/telemetry";
 import { PeriodicSweeper } from "./periodic-sweeper.js";
 
 export interface SignalSweeperOptions {

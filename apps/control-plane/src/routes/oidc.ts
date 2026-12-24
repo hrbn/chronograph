@@ -3,8 +3,8 @@ import type { FastifyInstance } from "fastify";
 import { createRemoteJWKSet, jwtVerify, SignJWT } from "jose";
 import type pg from "pg";
 import { z } from "zod";
-import { lookupOidcUser } from "@chronograph/db";
-import type { ChronographMetrics } from "@chronograph/protocol/telemetry";
+import { lookupOidcUser } from "@hrbn/chronograph-db";
+import type { ChronographMetrics } from "@hrbn/chronograph-protocol/telemetry";
 import type { ControlPlaneConfig } from "../config.js";
 import {
   enforcePrincipal,

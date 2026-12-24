@@ -6,7 +6,7 @@ import type {
   QueueMode,
   TaskType,
   TraceContext,
-} from "@chronograph/protocol";
+} from "@hrbn/chronograph-protocol";
 import { appendWorkflowEvent } from "./events.js";
 import { toQueueMode, type WakeupHint } from "./run-lifecycle.js";
 

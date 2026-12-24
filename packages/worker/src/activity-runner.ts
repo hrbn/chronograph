@@ -9,13 +9,13 @@ import {
   type PayloadCodec,
   type QueueMode,
   type SerializedErrorEnvelope,
-} from "@chronograph/protocol";
-import { injectTraceContext } from "@chronograph/protocol/telemetry";
+} from "@hrbn/chronograph-protocol";
+import { injectTraceContext } from "@hrbn/chronograph-protocol/telemetry";
 import {
   validateStandardSchema,
   type ActivityContext,
   type AnyActivityDefinition,
-} from "@chronograph/sdk";
+} from "@hrbn/chronograph-sdk";
 import type { WorkerTransport } from "./transport.js";
 
 function findShadowMock(task: ClaimedTask): ActivityMockSpec | null {

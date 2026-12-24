@@ -5,8 +5,8 @@ import {
   type ClaimedTask,
   type CompleteActivityRequest,
   type FailTaskRequest,
-} from "@chronograph/protocol";
-import { defineActivity, defineWorkflow } from "@chronograph/sdk";
+} from "@hrbn/chronograph-protocol";
+import { defineActivity, defineWorkflow } from "@hrbn/chronograph-sdk";
 import { ChronographWorker, executeActivityTask, type WorkerTransport } from "../src/index.js";
 
 function makeMockTransport(overrides: Partial<WorkerTransport> = {}): WorkerTransport {
@@ -51,7 +51,7 @@ function makeActivityTask(overrides: Partial<ClaimedTask> = {}): ClaimedTask {
   };
 }
 
-describe("@chronograph/worker", () => {
+describe("@hrbn/chronograph-worker", () => {
   const disburse = defineActivity({
     name: "disburse-funds",
     allowInShadow: false,

@@ -8,7 +8,7 @@ import {
   type TraceContext,
   type WorkflowCommand,
   type WorkflowRunStatus,
-} from "@chronograph/protocol";
+} from "@hrbn/chronograph-protocol";
 import { appendWorkflowEvent } from "./events.js";
 import {
   enqueueCoalescedWorkflowTurn,

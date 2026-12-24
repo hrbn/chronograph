@@ -1,8 +1,8 @@
 import Fastify from "fastify";
 import type pg from "pg";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createChronographMetrics } from "@chronograph/protocol/telemetry";
-import { ChronographClient, defineWorkflow } from "@chronograph/sdk";
+import { createChronographMetrics } from "@hrbn/chronograph-protocol/telemetry";
+import { ChronographClient, defineWorkflow } from "@hrbn/chronograph-sdk";
 import { z } from "zod";
 import {
   parseApiKeyToken,
@@ -577,6 +577,7 @@ describe("control-plane rate limiting & worker auth helpers", () => {
         HOST: "127.0.0.1",
         DATABASE_URL_API: "postgres://unused:unused@127.0.0.1:5432/unused",
         CHRONOGRAPH_AUTH_MODE: "oidc",
+        CHRONOGRAPH_SESSION_SECRET: "rate-limit-oidc-test-session-secret-0123",
         RATE_LIMIT_API_PER_MIN: "2",
         LOG_LEVEL: "silent",
       }),
@@ -627,6 +628,7 @@ describe("control-plane rate limiting & worker auth helpers", () => {
         HOST: "127.0.0.1",
         DATABASE_URL_API: "postgres://unused:unused@127.0.0.1:5432/unused",
         CHRONOGRAPH_AUTH_MODE: "oidc",
+        CHRONOGRAPH_SESSION_SECRET: "rate-limit-oidc-test-session-secret-0123",
         LOG_LEVEL: "silent",
       }),
       apiPool: mockPool,

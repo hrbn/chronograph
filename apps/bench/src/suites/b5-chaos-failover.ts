@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { ECSClient, ListTasksCommand, StopTaskCommand } from "@aws-sdk/client-ecs";
 import type pg from "pg";
-import { startWorkflowRun } from "@chronograph/db";
-import { defaultPayloadCodec } from "@chronograph/protocol";
+import { startWorkflowRun } from "@hrbn/chronograph-db";
+import { defaultPayloadCodec } from "@hrbn/chronograph-protocol";
 
 export interface B5Report {
   suite: "B5";

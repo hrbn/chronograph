@@ -13,7 +13,7 @@ import type {
   WorkflowEvent,
   WorkflowRunStatus,
   WorkflowRunSummary,
-} from "@chronograph/protocol";
+} from "@hrbn/chronograph-protocol";
 
 export type { DemoWorkerInfo, DemoWorkersResponse };
 

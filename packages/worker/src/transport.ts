@@ -10,7 +10,7 @@ import type {
   ReleaseTaskRequest,
   RunEventsResponse,
   WorkerTokenResponse,
-} from "@chronograph/protocol";
+} from "@hrbn/chronograph-protocol";
 
 export interface WorkerTransport {
   claimTasks(req: ClaimTasksRequest): Promise<ClaimTasksResponse>;

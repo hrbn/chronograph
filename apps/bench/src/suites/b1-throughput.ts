@@ -6,14 +6,14 @@ import {
   completeWorkflowTurn,
   startWorkflowRun,
   withTenantTx,
-} from "@chronograph/db";
-import { defaultPayloadCodec } from "@chronograph/protocol";
+} from "@hrbn/chronograph-db";
+import { defaultPayloadCodec } from "@hrbn/chronograph-protocol";
 import {
   ChronographWorker,
   createClientCredentialsAuthProvider,
   HttpWorkerTransport,
   type WorkerTransport,
-} from "@chronograph/worker";
+} from "@hrbn/chronograph-worker";
 import { benchHttpStepActivity, benchHttpWorkflow } from "./b1-throughput.workflow.js";
 
 export interface B1TierResult {

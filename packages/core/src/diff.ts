@@ -1,4 +1,4 @@
-import type { DiffEntry, WorkflowEvent } from "@chronograph/protocol";
+import type { DiffEntry, WorkflowEvent } from "@hrbn/chronograph-protocol";
 
 function eventAlignmentKey(ev: WorkflowEvent): string {
   return ev.commandId ? `${ev.commandId}::${ev.eventType}` : `seq:${ev.seq}::${ev.eventType}`;

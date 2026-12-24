@@ -2,10 +2,10 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { PostgreSqlContainer, type StartedPostgreSqlContainer } from "@testcontainers/postgresql";
 import pg from "pg";
 import { z } from "zod";
-import { createPgPool, getWorkflowRun, runMigrations, withTenantTx } from "@chronograph/db";
-import { defineActivity, defineWorkflow } from "@chronograph/sdk";
-import { fromPg, startWorkflowInTx } from "@chronograph/sdk/pg-tx";
-import { ChronographWorker, HttpWorkerTransport } from "@chronograph/worker";
+import { createPgPool, getWorkflowRun, runMigrations, withTenantTx } from "@hrbn/chronograph-db";
+import { defineActivity, defineWorkflow } from "@hrbn/chronograph-sdk";
+import { fromPg, startWorkflowInTx } from "@hrbn/chronograph-sdk/pg-tx";
+import { ChronographWorker, HttpWorkerTransport } from "@hrbn/chronograph-worker";
 import { loadConfig } from "../src/config.js";
 import { buildControlPlaneServer } from "../src/server.js";
 
@@ -90,7 +90,7 @@ describe("Control Plane Worker RPC + ChronographWorker end-to-end (Phase 1)", ()
       },
     });
 
-    // Trigger inside a PostgreSQL transaction via @chronograph/sdk/pg-tx
+    // Trigger inside a PostgreSQL transaction via @hrbn/chronograph-sdk/pg-tx
     const c = await adminPool.connect();
     let runId: string;
     try {
@@ -210,6 +210,7 @@ describe("Control Plane Worker RPC + ChronographWorker end-to-end (Phase 1)", ()
         HOST: "127.0.0.1",
         DATABASE_URL_API: container.getConnectionUri(),
         CHRONOGRAPH_AUTH_MODE: "oidc",
+        CHRONOGRAPH_SESSION_SECRET: "worker-rpc-oidc-test-session-secret-0123",
         LOG_LEVEL: "silent",
       }),
       apiPool,

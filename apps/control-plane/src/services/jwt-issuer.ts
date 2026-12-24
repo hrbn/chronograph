@@ -9,8 +9,8 @@ import {
   type JWK,
 } from "jose";
 import { z } from "zod";
-import { hashClientSecretSync, verifyClientSecret } from "@chronograph/db";
-import { QUEUE_MODES, TENANT_ROLES, type QueueMode, type TenantRole } from "@chronograph/protocol";
+import { hashClientSecretSync, verifyClientSecret } from "@hrbn/chronograph-db";
+import { QUEUE_MODES, TENANT_ROLES, type QueueMode, type TenantRole } from "@hrbn/chronograph-protocol";
 import type { WorkerPrincipal } from "../plugins/worker-auth.js";
 
 const WORKER_JWT_ISSUER = "chronograph-control-plane";

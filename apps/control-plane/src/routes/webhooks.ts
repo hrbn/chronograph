@@ -7,14 +7,14 @@ import {
   lookupTenantWebhook,
   signalWorkflowRun,
   withTenantTx,
-} from "@chronograph/db";
-import { coerceEncodedPayload, PayloadTooLargeError } from "@chronograph/protocol";
+} from "@hrbn/chronograph-db";
+import { coerceEncodedPayload, PayloadTooLargeError } from "@hrbn/chronograph-protocol";
 import {
   getTracer,
   injectTraceContext,
   withLinkedSpan,
   type ChronographMetrics,
-} from "@chronograph/protocol/telemetry";
+} from "@hrbn/chronograph-protocol/telemetry";
 import type { SlidingWindowRateLimiter } from "../services/rate-limit.js";
 import type { WakeupBus } from "../services/wakeup.js";
 

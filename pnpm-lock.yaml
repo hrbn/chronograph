@@ -188,27 +188,27 @@ importers:
       '@aws-sdk/client-cognito-identity-provider':
         specifier: ^3.777.0
         version: 3.1194.0
-      '@chronograph/control-plane':
-        specifier: workspace:*
-        version: link:apps/control-plane
-      '@chronograph/db':
-        specifier: workspace:*
-        version: link:packages/db
-      '@chronograph/eslint-plugin':
-        specifier: workspace:*
-        version: link:packages/eslint-plugin
-      '@chronograph/protocol':
-        specifier: workspace:*
-        version: link:packages/protocol
-      '@chronograph/sdk':
-        specifier: workspace:*
-        version: link:packages/sdk
-      '@chronograph/worker':
-        specifier: workspace:*
-        version: link:packages/worker
       '@eslint/js':
         specifier: ^9.22.0
         version: 9.39.5
+      '@hrbn/chronograph-control-plane':
+        specifier: workspace:*
+        version: link:apps/control-plane
+      '@hrbn/chronograph-db':
+        specifier: workspace:*
+        version: link:packages/db
+      '@hrbn/chronograph-eslint-plugin':
+        specifier: workspace:*
+        version: link:packages/eslint-plugin
+      '@hrbn/chronograph-protocol':
+        specifier: workspace:*
+        version: link:packages/protocol
+      '@hrbn/chronograph-sdk':
+        specifier: workspace:*
+        version: link:packages/sdk
+      '@hrbn/chronograph-worker':
+        specifier: workspace:*
+        version: link:packages/worker
       '@playwright/test':
         specifier: ^1.51.0
         version: 1.66.1
@@ -269,22 +269,22 @@ importers:
       '@aws-sdk/client-ecs':
         specifier: ^3.777.0
         version: 3.1194.0
-      '@chronograph/control-plane':
+      '@hrbn/chronograph-control-plane':
         specifier: workspace:*
         version: link:../control-plane
-      '@chronograph/core':
+      '@hrbn/chronograph-core':
         specifier: workspace:*
         version: link:../../packages/core
-      '@chronograph/db':
+      '@hrbn/chronograph-db':
         specifier: workspace:*
         version: link:../../packages/db
-      '@chronograph/protocol':
+      '@hrbn/chronograph-protocol':
         specifier: workspace:*
         version: link:../../packages/protocol
-      '@chronograph/sdk':
+      '@hrbn/chronograph-sdk':
         specifier: workspace:*
         version: link:../../packages/sdk
-      '@chronograph/worker':
+      '@hrbn/chronograph-worker':
         specifier: workspace:*
         version: link:../../packages/worker
       pg:
@@ -309,15 +309,6 @@ importers:
       '@aws-sdk/client-ecs':
         specifier: ^3.777.0
         version: 3.1194.0
-      '@chronograph/core':
-        specifier: workspace:*
-        version: link:../../packages/core
-      '@chronograph/db':
-        specifier: workspace:*
-        version: link:../../packages/db
-      '@chronograph/protocol':
-        specifier: workspace:*
-        version: link:../../packages/protocol
       '@fastify/cookie':
         specifier: ^11.0.2
         version: 11.1.6
@@ -327,6 +318,15 @@ importers:
       '@fastify/static':
         specifier: ^8.1.0
         version: 8.3.0
+      '@hrbn/chronograph-core':
+        specifier: workspace:*
+        version: link:../../packages/core
+      '@hrbn/chronograph-db':
+        specifier: workspace:*
+        version: link:../../packages/db
+      '@hrbn/chronograph-protocol':
+        specifier: workspace:*
+        version: link:../../packages/protocol
       '@simplewebauthn/server':
         specifier: ^13.1.1
         version: 13.3.3
@@ -349,10 +349,10 @@ importers:
         specifier: ^4.0.0
         version: 4.6.7
     devDependencies:
-      '@chronograph/sdk':
+      '@hrbn/chronograph-sdk':
         specifier: workspace:*
         version: link:../../packages/sdk
-      '@chronograph/worker':
+      '@hrbn/chronograph-worker':
         specifier: workspace:*
         version: link:../../packages/worker
       '@testcontainers/postgresql':
@@ -376,13 +376,13 @@ importers:
 
   apps/demo-worker:
     dependencies:
-      '@chronograph/protocol':
+      '@hrbn/chronograph-protocol':
         specifier: workspace:*
         version: link:../../packages/protocol
-      '@chronograph/sdk':
+      '@hrbn/chronograph-sdk':
         specifier: workspace:*
         version: link:../../packages/sdk
-      '@chronograph/worker':
+      '@hrbn/chronograph-worker':
         specifier: workspace:*
         version: link:../../packages/worker
       zod:
@@ -398,7 +398,7 @@ importers:
 
   apps/web:
     dependencies:
-      '@chronograph/protocol':
+      '@hrbn/chronograph-protocol':
         specifier: workspace:*
         version: link:../../packages/protocol
       '@simplewebauthn/browser':
@@ -435,7 +435,7 @@ importers:
 
   packages/core:
     dependencies:
-      '@chronograph/protocol':
+      '@hrbn/chronograph-protocol':
         specifier: workspace:*
         version: link:../protocol
     devDependencies:
@@ -454,7 +454,7 @@ importers:
 
   packages/db:
     dependencies:
-      '@chronograph/protocol':
+      '@hrbn/chronograph-protocol':
         specifier: workspace:*
         version: link:../protocol
       kysely:
@@ -537,7 +537,7 @@ importers:
 
   packages/sdk:
     dependencies:
-      '@chronograph/protocol':
+      '@hrbn/chronograph-protocol':
         specifier: workspace:*
         version: link:../protocol
       '@standard-schema/spec':
@@ -559,13 +559,13 @@ importers:
 
   packages/worker:
     dependencies:
-      '@chronograph/core':
+      '@hrbn/chronograph-core':
         specifier: workspace:*
         version: link:../core
-      '@chronograph/protocol':
+      '@hrbn/chronograph-protocol':
         specifier: workspace:*
         version: link:../protocol
-      '@chronograph/sdk':
+      '@hrbn/chronograph-sdk':
         specifier: workspace:*
         version: link:../sdk
       undici:

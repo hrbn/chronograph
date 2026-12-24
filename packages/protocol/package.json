@@ -1,8 +1,19 @@
 {
-  "name": "@chronograph/protocol",
+  "name": "@hrbn/chronograph-protocol",
   "version": "0.1.0",
   "description": "Wire schemas, payload codecs, workflow/event types, errors, and OpenTelemetry/Prometheus telemetry",
-  "private": true,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/hrbn/chronograph.git",
+    "directory": "packages/protocol"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com"
+  },
   "type": "module",
   "files": ["dist"],
   "exports": {

@@ -39,9 +39,9 @@ output "ecs_worker_service_name" {
 }
 
 output "console_url" {
-  value = "http://localhost:8080"
+  value = var.public_origin
 }
 
 output "jaeger_url" {
-  value = "http://localhost:16686"
+  value = var.jaeger_ui_url
 }

@@ -1,5 +1,5 @@
 import type pg from "pg";
-import type { ApprovalDecision, TraceContext, WebAuthnReceipt, WorkflowRunStatus } from "@chronograph/protocol";
+import type { ApprovalDecision, TraceContext, WebAuthnReceipt, WorkflowRunStatus } from "@hrbn/chronograph-protocol";
 import { appendWorkflowEvent } from "./events.js";
 import {
   enqueueCoalescedWorkflowTurn,

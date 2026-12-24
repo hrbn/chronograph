@@ -4,8 +4,8 @@ import { defineWorkspace } from "vitest/config";
 
 const rootDir = path.dirname(fileURLToPath(import.meta.url));
 const workspaceAliases = {
-  "@chronograph/core": path.resolve(rootDir, "packages/core/src/index.ts"),
-  "@chronograph/db": path.resolve(rootDir, "packages/db/src/index.ts"),
+  "@hrbn/chronograph-core": path.resolve(rootDir, "packages/core/src/index.ts"),
+  "@hrbn/chronograph-db": path.resolve(rootDir, "packages/db/src/index.ts"),
 };
 
 export default defineWorkspace([

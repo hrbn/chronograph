@@ -9,7 +9,7 @@ import {
   type OverrideMeta,
   type TraceContext,
   type WorkflowEvent,
-} from "@chronograph/protocol";
+} from "@hrbn/chronograph-protocol";
 import { appendWorkflowEvent, listRunEvents } from "./events.js";
 import { enqueueCoalescedWorkflowTurn, type WakeupHint } from "./run-lifecycle.js";
 
