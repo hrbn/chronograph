@@ -23,7 +23,11 @@ import { registerForkRoutes } from "./routes/forks.js";
 import { registerHealthRoutes } from "./routes/health.js";
 import { registerJwksRoutes } from "./routes/jwks.js";
 import { registerOAuthRoutes } from "./routes/oauth.js";
-import { registerOidcRoutes } from "./routes/oidc.js";
+import {
+  isOidcLoginConfigured,
+  isPasswordLoginConfigured,
+  registerOidcRoutes,
+} from "./routes/oidc.js";
 import { registerRunsRoutes } from "./routes/runs.js";
 import { registerSseRoutes } from "./routes/sse.js";
 import { registerWebhookRoutes } from "./routes/webhooks.js";
@@ -220,6 +224,10 @@ export async function buildControlPlaneServer(deps: ControlPlaneServerDeps): Pro
 
   app.get("/v1/ui-config", async () => ({
     authMode: deps.config.CHRONOGRAPH_AUTH_MODE,
+    demoMode: deps.config.ENABLE_DEMO_MODE,
+    oidcEnabled: isOidcLoginConfigured(deps.config),
+    oidcProviderName: deps.config.OIDC_PROVIDER_NAME,
+    passwordLoginEnabled: isPasswordLoginConfigured(deps.config),
     demoChaosEnabled: deps.config.ENABLE_DEMO_CHAOS,
     jaegerUiUrl: deps.config.JAEGER_UI_URL,
   }));
