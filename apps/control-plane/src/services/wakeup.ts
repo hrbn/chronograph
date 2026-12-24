@@ -1,5 +1,5 @@
-import type { WakeupHint } from "@chronograph/db";
-import { UNKNOWN_SEQ, type QueueMode, type TaskType } from "@chronograph/protocol";
+import type { WakeupHint } from "@hrbn/chronograph-db";
+import { UNKNOWN_SEQ, type QueueMode, type TaskType } from "@hrbn/chronograph-protocol";
 import type { RedisCoordinator } from "./redis.js";
 
 export interface WakeupKey {

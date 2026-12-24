@@ -1,5 +1,5 @@
 import type { FastifyRequest } from "fastify";
-import type { QueueMode } from "@chronograph/protocol";
+import type { QueueMode } from "@hrbn/chronograph-protocol";
 import type { ControlPlaneConfig } from "../config.js";
 import type { WorkerJwtIssuer } from "../services/jwt-issuer.js";
 

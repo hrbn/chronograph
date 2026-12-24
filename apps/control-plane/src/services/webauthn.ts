@@ -10,13 +10,13 @@ import {
   type PublicKeyCredentialRequestOptionsJSON,
   type RegistrationResponseJSON,
 } from "@simplewebauthn/server";
-import type { WebAuthnCredentialRecord } from "@chronograph/db";
+import type { WebAuthnCredentialRecord } from "@hrbn/chronograph-db";
 import {
   buildApprovalChallenge,
   canonicalJsonDigestHex,
   type ApprovalDecision,
   type WebAuthnReceipt,
-} from "@chronograph/protocol";
+} from "@hrbn/chronograph-protocol";
 
 export interface WebAuthnServiceConfig {
   rpName: string;

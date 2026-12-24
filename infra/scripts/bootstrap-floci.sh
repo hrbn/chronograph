@@ -97,15 +97,30 @@ export TF_VAR_floci_internal_endpoint="http://${FLOCI_IP}:4566"
 export TF_VAR_control_plane_internal_url="http://host.docker.internal:8080"
 export TF_VAR_jaeger_otlp_internal_endpoint="http://host.docker.internal:4317"
 export TF_VAR_jwt_active_key_pem="${JWT_ACTIVE_KEY_PEM}"
+export TF_VAR_db_master_password="${DB_MASTER_PASSWORD}"
+export TF_VAR_db_api_password="${DB_API_PASSWORD}"
+export TF_VAR_db_system_password="${DB_SYSTEM_PASSWORD}"
 if [[ "${TOFU_MODE}" == "docker" ]]; then
   TOFU_ENDPOINT_VAR="http://${FLOCI_IP}:4566"
 else
   TOFU_ENDPOINT_VAR="${FLOCI_ENDPOINT}"
 fi
 
+TOFU_COMMON_VARS=(
+  -var="floci_endpoint=${TOFU_ENDPOINT_VAR}"
+  -var="floci_internal_endpoint=${TF_VAR_floci_internal_endpoint}"
+  -var="control_plane_internal_url=${TF_VAR_control_plane_internal_url}"
+  -var="jaeger_otlp_internal_endpoint=${TF_VAR_jaeger_otlp_internal_endpoint}"
+  -var="db_master_password=${DB_MASTER_PASSWORD}"
+  -var="db_api_password=${DB_API_PASSWORD}"
+  -var="db_system_password=${DB_SYSTEM_PASSWORD}"
+)
+
 echo "==> [4/6] Stage 1 OpenTofu apply: VPC, RDS PostgreSQL 17, ElastiCache Redis, Cognito & ECS Cluster"
 run_tofu init -input=false
-run_tofu apply -auto-approve -input=false -var="floci_endpoint=${TOFU_ENDPOINT_VAR}" -var="deploy_services=false"
+run_tofu apply -auto-approve -input=false \
+  "${TOFU_COMMON_VARS[@]}" \
+  -var="deploy_services=false"
 
 RDS_ADDRESS="$(run_tofu output -raw rds_address)"
 RDS_PORT="$(run_tofu output -raw rds_port)"
@@ -165,10 +180,6 @@ for i in $(seq 1 40); do
 done
 
 echo "==> [5/6] Running SQL migrations and deterministic demo seeding (seed-demo.ts)"
-# On AWS RDS / Floci RDS, the master role lacks BYPASSRLS; grant via rdsadmin so 001_roles_and_schema.sql can create chronograph_system (BYPASSRLS)
-if [[ -n "${RDS_CONTAINER}" ]]; then
-  docker exec "${RDS_CONTAINER}" psql -U rdsadmin -d "${RDS_DB_NAME}" -c "ALTER ROLE chronograph WITH SUPERUSER BYPASSRLS;" >/dev/null 2>&1 || true
-fi
 DATABASE_URL_ADMIN="${DATABASE_URL_ADMIN}" \
 DB_API_PASSWORD="${DB_API_PASSWORD}" \
 DB_SYSTEM_PASSWORD="${DB_SYSTEM_PASSWORD}" \
@@ -179,7 +190,7 @@ pnpm -C "${REPO_ROOT}" exec tsx infra/scripts/seed-demo.ts
 
 echo "==> [6/6] Stage 2 OpenTofu apply: Deploying ECS services (Jaeger, Control Plane, 2x Scheduler, 2x Worker-Live, 1x Worker-Shadow)"
 run_tofu apply -auto-approve -input=false \
-  -var="floci_endpoint=${TOFU_ENDPOINT_VAR}" \
+  "${TOFU_COMMON_VARS[@]}" \
   -var="rds_host_override=${RDS_BRIDGE_IP}" \
   -var="redis_host_override=${REDIS_BRIDGE_IP}" \
   -var="deploy_services=true"

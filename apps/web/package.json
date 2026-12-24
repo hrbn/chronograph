@@ -1,5 +1,5 @@
 {
-  "name": "@chronograph/web",
+  "name": "@hrbn/chronograph-web",
   "version": "0.1.0",
   "private": true,
   "type": "module",
@@ -10,7 +10,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@chronograph/protocol": "workspace:*",
+    "@hrbn/chronograph-protocol": "workspace:*",
     "@simplewebauthn/browser": "^13.1.0",
     "@tanstack/react-query": "^5.69.0",
     "@tanstack/react-router": "^1.114.20",

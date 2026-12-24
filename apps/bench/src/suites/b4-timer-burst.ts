@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type pg from "pg";
-import { sweepDueTimersBatch } from "@chronograph/db";
-import { defaultPayloadCodec } from "@chronograph/protocol";
+import { sweepDueTimersBatch } from "@hrbn/chronograph-db";
+import { defaultPayloadCodec } from "@hrbn/chronograph-protocol";
 import { percentile } from "./b1-throughput.js";
 
 export interface B4Report {

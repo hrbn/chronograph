@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { PostgreSqlContainer, type StartedPostgreSqlContainer } from "@testcontainers/postgresql";
 import pg from "pg";
-import { defaultPayloadCodec, ForkValidationError } from "@chronograph/protocol";
+import { defaultPayloadCodec, ForkValidationError } from "@hrbn/chronograph-protocol";
 import {
   assertRunInWorkerScope,
   cancelWorkflowRun,
@@ -34,7 +34,7 @@ import {
   withTenantTx,
 } from "../src/index.js";
 
-describe("@chronograph/db fencing, immutability, RLS, and forks (PostgreSQL 17)", () => {
+describe("@hrbn/chronograph-db fencing, immutability, RLS, and forks (PostgreSQL 17)", () => {
   let container: StartedPostgreSqlContainer;
   let adminPool: pg.Pool;
   let apiPool: pg.Pool;

@@ -1,6 +1,6 @@
 import js from "@eslint/js";
 import tseslint from "typescript-eslint";
-import chronographPlugin from "@chronograph/eslint-plugin";
+import chronographPlugin from "@hrbn/chronograph-eslint-plugin";
 
 export default tseslint.config(
   {

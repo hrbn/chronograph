@@ -1,8 +1,19 @@
 {
-  "name": "@chronograph/core",
+  "name": "@hrbn/chronograph-core",
   "version": "0.1.0",
   "description": "Deterministic workflow replay engine, command context, and run diffing utilities",
-  "private": true,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/hrbn/chronograph.git",
+    "directory": "packages/core"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com"
+  },
   "type": "module",
   "files": ["dist"],
   "exports": {
@@ -16,7 +27,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@chronograph/protocol": "workspace:*"
+    "@hrbn/chronograph-protocol": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "^22.13.10",

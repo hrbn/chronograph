@@ -1,11 +1,11 @@
 import os from "node:os";
-import type { QueueMode } from "@chronograph/protocol";
-import { initOtelSdk } from "@chronograph/protocol/telemetry";
+import type { QueueMode } from "@hrbn/chronograph-protocol";
+import { initOtelSdk } from "@hrbn/chronograph-protocol/telemetry";
 import {
   ChronographWorker,
   createClientCredentialsAuthProvider,
   HttpWorkerTransport,
-} from "@chronograph/worker";
+} from "@hrbn/chronograph-worker";
 import { payoutActivities } from "./activities/payout.activities.js";
 import { vendorPayoutWorkflow } from "./workflows/vendor-payout.workflow.js";
 

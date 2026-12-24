@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
-import { WORKFLOW_EVENT_TYPES, type WorkflowEvent } from "@chronograph/protocol";
+import { WORKFLOW_EVENT_TYPES, type WorkflowEvent } from "@hrbn/chronograph-protocol";
 import { api } from "../api/client";
 import { CopyButton } from "../components/CopyButton";
 import { DiffViewer } from "../components/DiffViewer";

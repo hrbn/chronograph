@@ -9,6 +9,8 @@ import {
   generateKeygenBundle,
   isDirectEntrypoint,
   parseCliArgs,
+  resolveAdminDatabaseUrl,
+  resolveSystemOrAdminDatabaseUrl,
   runAdminCli,
 } from "../src/cli/admin.js";
 
@@ -100,6 +102,26 @@ describe("chronograph-admin CLI parsing, keygen, and DB-URL partitioning", () =>
     const capNoDb = makeCaptureIo();
     expect(await runAdminCli(["tenant", "create", "--slug", "acme"], {}, capNoDb.io)).toBe(1);
     expect(capNoDb.err.join("\n")).toContain("requires DATABASE_URL_SYSTEM or DATABASE_URL_ADMIN");
+
+    // DB_* fallback encodes URI-delimiter passwords safely
+    const adminUrl = resolveAdminDatabaseUrl({
+      DB_HOST: "postgres",
+      DB_PORT: "5432",
+      DB_NAME: "chronograph",
+      DB_ADMIN_USER: "admin",
+      DB_ADMIN_PASSWORD: "a/b?c#d@e",
+    });
+    expect(adminUrl).toBeDefined();
+    expect(decodeURIComponent(new URL(adminUrl!).password)).toBe("a/b?c#d@e");
+
+    const sysUrl = resolveSystemOrAdminDatabaseUrl({
+      DB_HOST: "postgres",
+      DB_NAME: "chronograph",
+      DB_SYSTEM_PASSWORD: "s/y?s#pw",
+    });
+    expect(sysUrl).toBeDefined();
+    expect(new URL(sysUrl!).username).toBe("chronograph_system");
+    expect(decodeURIComponent(new URL(sysUrl!).password)).toBe("s/y?s#pw");
   });
 
   it("detects direct CLI invocation even when invoked through a symlink", () => {

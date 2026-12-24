@@ -1,5 +1,5 @@
 {
-  "name": "@chronograph/demo-worker",
+  "name": "@hrbn/chronograph-demo-worker",
   "version": "0.1.0",
   "private": true,
   "type": "module",
@@ -10,9 +10,9 @@
     "start": "node dist/index.js"
   },
   "dependencies": {
-    "@chronograph/protocol": "workspace:*",
-    "@chronograph/sdk": "workspace:*",
-    "@chronograph/worker": "workspace:*",
+    "@hrbn/chronograph-protocol": "workspace:*",
+    "@hrbn/chronograph-sdk": "workspace:*",
+    "@hrbn/chronograph-worker": "workspace:*",
     "zod": "^4.0.0"
   },
   "devDependencies": {

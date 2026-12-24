@@ -1,8 +1,19 @@
 {
-  "name": "@chronograph/sdk",
+  "name": "@hrbn/chronograph-sdk",
   "version": "0.1.0",
   "description": "Strongly typed workflow and activity SDK plus PostgreSQL transactional ingress helpers",
-  "private": true,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/hrbn/chronograph.git",
+    "directory": "packages/sdk"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com"
+  },
   "type": "module",
   "files": ["dist"],
   "exports": {
@@ -20,7 +31,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@chronograph/protocol": "workspace:*",
+    "@hrbn/chronograph-protocol": "workspace:*",
     "@standard-schema/spec": "^1.0.0",
     "zod": "^4.0.0"
   },

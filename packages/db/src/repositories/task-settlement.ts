@@ -7,7 +7,7 @@ import type {
   TaskType,
   TraceContext,
   WorkflowRunStatus,
-} from "@chronograph/protocol";
+} from "@hrbn/chronograph-protocol";
 import { appendWorkflowEvent } from "./events.js";
 import {
   cleanupOpenRunResources,

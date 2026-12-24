@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { PostgreSqlContainer, type StartedPostgreSqlContainer } from "@testcontainers/postgresql";
 import type { FastifyInstance } from "fastify";
 import type pg from "pg";
-import { createApiKey, createPgPool, withRoleTx } from "@chronograph/db";
+import { createApiKey, createPgPool, withRoleTx } from "@hrbn/chronograph-db";
 import { generateKeygenBundle, runAdminCli } from "../src/cli/admin.js";
 import { loadConfig } from "../src/config.js";
 import { SESSION_COOKIE_NAME, signSessionToken } from "../src/plugins/csrf-rbac.js";

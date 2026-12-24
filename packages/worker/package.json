@@ -1,8 +1,19 @@
 {
-  "name": "@chronograph/worker",
+  "name": "@hrbn/chronograph-worker",
   "version": "0.1.0",
   "description": "HTTP-only worker runtime, activity runner, and Ed25519 RPC transport",
-  "private": true,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/hrbn/chronograph.git",
+    "directory": "packages/worker"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com"
+  },
   "type": "module",
   "files": ["dist"],
   "exports": {
@@ -16,9 +27,9 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@chronograph/core": "workspace:*",
-    "@chronograph/protocol": "workspace:*",
-    "@chronograph/sdk": "workspace:*",
+    "@hrbn/chronograph-core": "workspace:*",
+    "@hrbn/chronograph-protocol": "workspace:*",
+    "@hrbn/chronograph-sdk": "workspace:*",
     "undici": "^7.5.0"
   },
   "devDependencies": {

@@ -1,10 +1,10 @@
 import type pg from "pg";
-import { sweepExpiredLeasesBatch, type WakeupHint } from "@chronograph/db";
+import { sweepExpiredLeasesBatch, type WakeupHint } from "@hrbn/chronograph-db";
 import {
   getTracer,
   withLinkedSpan,
   type ChronographMetrics,
-} from "@chronograph/protocol/telemetry";
+} from "@hrbn/chronograph-protocol/telemetry";
 import { PeriodicSweeper } from "./periodic-sweeper.js";
 
 export interface LeaseReaperOptions {

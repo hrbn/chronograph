@@ -3,11 +3,12 @@ import {
   ECSClient,
   ListTasksCommand,
   StopTaskCommand,
+  type ECSClientConfig,
 } from "@aws-sdk/client-ecs";
 import type { FastifyInstance } from "fastify";
 import type pg from "pg";
-import { countActiveLeasesByWorker, withTenantTx } from "@chronograph/db";
-import type { DemoWorkerInfo, DemoWorkersResponse } from "@chronograph/protocol";
+import { countActiveLeasesByWorker, withTenantTx } from "@hrbn/chronograph-db";
+import type { DemoWorkerInfo, DemoWorkersResponse } from "@hrbn/chronograph-protocol";
 import type { ControlPlaneConfig } from "../config.js";
 import {
   ALL_READ_ROLES,
@@ -34,15 +35,23 @@ function extractTaskId(arn: string): string {
   return parts[parts.length - 1] ?? arn;
 }
 
-export function createAwsEcsChaosClient(config: ControlPlaneConfig): EcsChaosClient {
-  const client = new ECSClient({
+export function buildAwsEcsClientConfig(
+  config: ControlPlaneConfig,
+  env: NodeJS.ProcessEnv = process.env,
+): ECSClientConfig {
+  const accessKeyId = env.AWS_ACCESS_KEY_ID?.trim();
+  const secretAccessKey = env.AWS_SECRET_ACCESS_KEY?.trim();
+  return {
     region: config.AWS_REGION,
     ...(config.AWS_ENDPOINT_URL !== undefined ? { endpoint: config.AWS_ENDPOINT_URL } : {}),
-    credentials: {
-      accessKeyId: process.env.AWS_ACCESS_KEY_ID ?? "test",
-      secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY ?? "test",
-    },
-  });
+    ...(accessKeyId && secretAccessKey
+      ? { credentials: { accessKeyId, secretAccessKey } }
+      : {}),
+  };
+}
+
+export function createAwsEcsChaosClient(config: ControlPlaneConfig): EcsChaosClient {
+  const client = new ECSClient(buildAwsEcsClientConfig(config));
 
   return {
     async listWorkerTasks(cluster, serviceName) {

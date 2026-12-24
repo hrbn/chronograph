@@ -13,6 +13,7 @@ import {
   listTenantUsers,
   listWorkerClients,
   pinDbRoleToTenant,
+  resolvePostgresUrlFromEnv,
   revokeApiKey,
   revokeOAuthClient,
   revokeWorkerClient,
@@ -23,8 +24,8 @@ import {
   upsertTenant,
   upsertTenantUser,
   withRoleTx,
-} from "@chronograph/db";
-import { isUuid, QUEUE_MODES, type QueueMode } from "@chronograph/protocol";
+} from "@hrbn/chronograph-db";
+import { isUuid, QUEUE_MODES, type QueueMode } from "@hrbn/chronograph-protocol";
 
 export interface CliIo {
   stdout: (msg: string) => void;
@@ -133,20 +134,46 @@ function parseCsvList(raw: string, flagName: string): string[] {
   return items;
 }
 
+export function resolveAdminDatabaseUrl(env: NodeJS.ProcessEnv): string | undefined {
+  return resolvePostgresUrlFromEnv(env, {
+    urlKey: "DATABASE_URL_ADMIN",
+    userKey: "DB_ADMIN_USER",
+    passwordKey: "DB_ADMIN_PASSWORD",
+  });
+}
+
+export function resolveSystemOrAdminDatabaseUrl(env: NodeJS.ProcessEnv): string | undefined {
+  return (
+    env.DATABASE_URL_SYSTEM?.trim() ||
+    env.DATABASE_URL_ADMIN?.trim() ||
+    resolvePostgresUrlFromEnv(env, {
+      userKey: "DB_SYSTEM_USER",
+      defaultUser: "chronograph_system",
+      passwordKey: "DB_SYSTEM_PASSWORD",
+    }) ||
+    resolvePostgresUrlFromEnv(env, {
+      userKey: "DB_ADMIN_USER",
+      passwordKey: "DB_ADMIN_PASSWORD",
+    })
+  );
+}
+
 function requireAdminDatabaseUrl(env: NodeJS.ProcessEnv, command: string): string {
-  const url = env.DATABASE_URL_ADMIN?.trim();
+  const url = resolveAdminDatabaseUrl(env);
   if (!url) {
     throw new Error(
-      `Command "${command}" requires DATABASE_URL_ADMIN (DATABASE_URL_SYSTEM does not have privileges for migrations, role setup, or db_role_tenants).`,
+      `Command "${command}" requires DATABASE_URL_ADMIN (or DB_HOST/DB_NAME/DB_ADMIN_USER/DB_ADMIN_PASSWORD; DATABASE_URL_SYSTEM does not have privileges for migrations, role setup, or db_role_tenants).`,
     );
   }
   return url;
 }
 
 function requireSystemOrAdminDatabaseUrl(env: NodeJS.ProcessEnv, command: string): string {
-  const url = env.DATABASE_URL_SYSTEM?.trim() || env.DATABASE_URL_ADMIN?.trim();
+  const url = resolveSystemOrAdminDatabaseUrl(env);
   if (!url) {
-    throw new Error(`Command "${command}" requires DATABASE_URL_SYSTEM or DATABASE_URL_ADMIN.`);
+    throw new Error(
+      `Command "${command}" requires DATABASE_URL_SYSTEM or DATABASE_URL_ADMIN (or DB_HOST/DB_NAME with DB_SYSTEM_PASSWORD or DB_ADMIN_USER/DB_ADMIN_PASSWORD).`,
+    );
   }
   return url;
 }

@@ -5,7 +5,7 @@ import {
   TENANT_ROLES,
   type QueueMode,
   type TenantRole,
-} from "@chronograph/protocol";
+} from "@hrbn/chronograph-protocol";
 import { withRoleTx, withSystemTx } from "../client.js";
 import { hashClientSecret } from "../secrets.js";
 

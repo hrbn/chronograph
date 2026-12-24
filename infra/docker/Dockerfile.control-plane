@@ -10,9 +10,9 @@ COPY packages ./packages
 COPY apps/control-plane ./apps/control-plane
 COPY apps/web ./apps/web
 
-RUN pnpm install --frozen-lockfile --filter @chronograph/control-plane... --filter @chronograph/web...
-RUN pnpm --filter @chronograph/control-plane... --filter @chronograph/web... build
-RUN pnpm --filter @chronograph/control-plane --prod deploy --legacy /deploy
+RUN pnpm install --frozen-lockfile --filter @hrbn/chronograph-control-plane... --filter @hrbn/chronograph-web...
+RUN pnpm --filter @hrbn/chronograph-control-plane... --filter @hrbn/chronograph-web... build
+RUN pnpm --filter @hrbn/chronograph-control-plane --prod deploy --legacy /deploy
 
 FROM node:22-alpine AS runner
 WORKDIR /app
@@ -20,9 +20,11 @@ ENV NODE_ENV=production
 
 COPY --from=builder --chown=node:node /deploy ./
 # Ensure SQL migrations are available for runtime migration tooling
-COPY --from=builder --chown=node:node /app/packages/db/migrations ./node_modules/@chronograph/db/migrations
+COPY --from=builder --chown=node:node /app/packages/db/migrations ./node_modules/@hrbn/chronograph-db/migrations
 # Bundle built Vite SPA static assets served by @fastify/static on /
 COPY --from=builder --chown=node:node /app/apps/web/dist ./web-dist
+# Pre-create node:node-owned secrets directory (0700) so empty Docker named volumes mount writable under USER node
+RUN mkdir -p /var/lib/chronograph/secrets && chown node:node /var/lib/chronograph/secrets && chmod 0700 /var/lib/chronograph/secrets
 
 USER node
 EXPOSE 8080 9091

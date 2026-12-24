@@ -10,7 +10,7 @@ import {
   loadConfig,
   SESSION_COOKIE_NAME,
   signSessionToken,
-} from "@chronograph/control-plane";
+} from "@hrbn/chronograph-control-plane";
 import {
   claimTaskBatch,
   completeWorkflowTurn,
@@ -19,10 +19,10 @@ import {
   resolveApprovalDecision,
   runMigrations,
   withTenantTx,
-} from "@chronograph/db";
-import { defaultPayloadCodec } from "@chronograph/protocol";
-import { ChronographClient, defineWorkflow } from "@chronograph/sdk";
-import { createClientCredentialsAuthProvider } from "@chronograph/worker";
+} from "@hrbn/chronograph-db";
+import { defaultPayloadCodec } from "@hrbn/chronograph-protocol";
+import { ChronographClient, defineWorkflow } from "@hrbn/chronograph-sdk";
+import { createClientCredentialsAuthProvider } from "@hrbn/chronograph-worker";
 import { z } from "zod";
 
 function withRole(connUri: string, role: string, password: string): string {

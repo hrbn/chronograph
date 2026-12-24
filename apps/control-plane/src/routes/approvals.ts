@@ -11,18 +11,18 @@ import {
   listUserWebAuthnCredentials,
   resolveApprovalDecision,
   withTenantTx,
-} from "@chronograph/db";
+} from "@hrbn/chronograph-db";
 import {
   ApprovalChallengeRequestSchema,
   ApprovalDecideRequestSchema,
   isUuid,
-} from "@chronograph/protocol";
+} from "@hrbn/chronograph-protocol";
 import {
   getTracer,
   injectTraceContext,
   withLinkedSpan,
   type ChronographMetrics,
-} from "@chronograph/protocol/telemetry";
+} from "@hrbn/chronograph-protocol/telemetry";
 import {
   ALL_READ_ROLES,
   enforcePrincipal,

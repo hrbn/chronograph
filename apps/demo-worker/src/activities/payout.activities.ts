@@ -1,5 +1,5 @@
-import { NonRetryableError } from "@chronograph/protocol";
-import { defineActivity } from "@chronograph/sdk";
+import { NonRetryableError } from "@hrbn/chronograph-protocol";
+import { defineActivity } from "@hrbn/chronograph-sdk";
 import { z } from "zod";
 
 function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
