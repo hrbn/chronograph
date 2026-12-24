@@ -174,6 +174,16 @@ export class ForkValidationError extends ChronographError {
   }
 }
 
+export class AdminValidationError extends ChronographError {
+  constructor(message: string, details?: Record<string, unknown>) {
+    super(message, {
+      code: "ADMIN_VALIDATION_ERROR",
+      retryable: false,
+      ...(details !== undefined ? { details } : {}),
+    });
+  }
+}
+
 export function toSerializedErrorEnvelope(
   err: unknown,
   defaultCode = "WORKFLOW_ERROR",

@@ -13,6 +13,7 @@ export const OIDC_PKCE_COOKIE_NAME = "chronograph_oidc_pkce";
 
 export const ALL_READ_ROLES: readonly TenantRole[] = TENANT_ROLES;
 export const OPERATOR_ROLES: readonly TenantRole[] = ["operator", "tenant_admin"];
+export const TENANT_ADMIN_ROLES: readonly TenantRole[] = ["tenant_admin"];
 
 const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const DUMMY_SECRET_HASH = `scrypt$00000000000000000000000000000000$${"0".repeat(64)}`;

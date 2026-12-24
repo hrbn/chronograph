@@ -1,5 +1,4 @@
-import { createPublicKey, randomBytes, scrypt, scryptSync, timingSafeEqual } from "node:crypto";
-import { promisify } from "node:util";
+import { createPublicKey } from "node:crypto";
 import {
   exportJWK,
   generateKeyPair,
@@ -10,10 +9,9 @@ import {
   type JWK,
 } from "jose";
 import { z } from "zod";
-import { TENANT_ROLES, type QueueMode, type TenantRole } from "@chronograph/protocol";
+import { hashClientSecretSync, verifyClientSecret } from "@chronograph/db";
+import { QUEUE_MODES, TENANT_ROLES, type QueueMode, type TenantRole } from "@chronograph/protocol";
 import type { WorkerPrincipal } from "../plugins/worker-auth.js";
-
-const scryptAsync = promisify(scrypt);
 
 const WORKER_JWT_ISSUER = "chronograph-control-plane";
 const WORKER_JWT_AUDIENCE = "chronograph-worker-rpc";
@@ -24,7 +22,7 @@ const WorkerJwtClaimsSchema = z.object({
   tenant_id: z.string().uuid(),
   namespace: z.string().min(1),
   queues: z.array(z.string().min(1)),
-  queue_mode: z.enum(["live", "shadow"]),
+  queue_mode: z.enum(QUEUE_MODES),
   worker_build_id: z.string().min(1),
 });
 
@@ -40,24 +38,8 @@ export interface ApiTokenPrincipal {
   roles: TenantRole[];
 }
 
-export function hashWorkerSecret(secret: string): string {
-  const salt = randomBytes(16).toString("hex");
-  const derived = scryptSync(secret, salt, 32).toString("hex");
-  return `scrypt$${salt}$${derived}`;
-}
-
-export async function verifyWorkerSecret(secret: string, storedHash: string): Promise<boolean> {
-  const parts = storedHash.split("$");
-  if (parts.length !== 3 || parts[0] !== "scrypt") {
-    return false;
-  }
-  const salt = parts[1]!;
-  const expectedHex = parts[2]!;
-  if (!/^[0-9a-f]+$/i.test(expectedHex) || expectedHex.length % 2 !== 0) return false;
-  const derived = (await scryptAsync(secret, salt, expectedHex.length / 2)) as Buffer;
-  const expected = Buffer.from(expectedHex, "hex");
-  return derived.length === expected.length && timingSafeEqual(derived, expected);
-}
+export const hashWorkerSecret = hashClientSecretSync;
+export const verifyWorkerSecret = verifyClientSecret;
 
 function normalizePem(raw: string): string {
   const trimmed = raw.trim();

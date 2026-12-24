@@ -5,8 +5,16 @@ import {
   CognitoIdentityProviderClient,
   InitiateAuthCommand,
 } from "@aws-sdk/client-cognito-identity-provider";
-import { hashWorkerSecret } from "@chronograph/control-plane";
-import { createPgPool, runMigrations, startWorkflowRun } from "@chronograph/db";
+import {
+  createPgPool,
+  runMigrations,
+  seedWorkerClient,
+  setupDatabaseRoles,
+  startWorkflowRun,
+  upsertTenant,
+  upsertTenantUser,
+  withRoleTx,
+} from "@chronograph/db";
 import { defaultPayloadCodec } from "@chronograph/protocol";
 
 const DEMO_TENANT_ID = "00000000-0000-4000-8000-000000000001";
@@ -123,18 +131,17 @@ async function main(): Promise<void> {
   const pool = createPgPool(databaseUrlAdmin, 5);
   try {
     await runMigrations(pool);
-
-    // Configure least-privilege API role and BYPASSRLS system role login passwords
-    await pool.query(`ALTER ROLE chronograph_api WITH LOGIN PASSWORD '${dbApiPassword.replace(/'/g, "''")}'`);
-    await pool.query(`ALTER ROLE chronograph_system WITH LOGIN PASSWORD '${dbSystemPassword.replace(/'/g, "''")}'`);
+    await setupDatabaseRoles(pool, {
+      apiPassword: dbApiPassword,
+      systemPassword: dbSystemPassword,
+    });
 
     console.log("==> Seeding tenant demo-acme...");
-    await pool.query(
-      `INSERT INTO chronograph.tenants (id, slug, webhook_secret)
-       VALUES ($1, $2, $3)
-       ON CONFLICT (id) DO UPDATE SET slug = EXCLUDED.slug, webhook_secret = EXCLUDED.webhook_secret`,
-      [DEMO_TENANT_ID, DEMO_TENANT_SLUG, DEMO_WEBHOOK_SECRET],
-    );
+    await upsertTenant(pool, {
+      id: DEMO_TENANT_ID,
+      slug: DEMO_TENANT_SLUG,
+      webhookSecret: DEMO_WEBHOOK_SECRET,
+    });
 
     const cognito = new CognitoIdentityProviderClient({
       region: awsRegion,
@@ -148,22 +155,15 @@ async function main(): Promise<void> {
     console.log("==> Seeding Cognito users and PostgreSQL RBAC memberships...");
     for (const u of DEMO_USERS) {
       const sub = await ensureCognitoUser(cognito, userPoolId, clientId, u.email);
-      const userRes = await pool.query<{ id: string }>(
-        `INSERT INTO chronograph.users (tenant_id, oidc_sub, email)
-         VALUES ($1, $2, $3)
-         ON CONFLICT (tenant_id, oidc_sub) DO UPDATE SET email = EXCLUDED.email
-         RETURNING id`,
-        [DEMO_TENANT_ID, sub, u.email],
+      await withRoleTx(pool, "chronograph_system", (c) =>
+        upsertTenantUser(c, {
+          tenantId: DEMO_TENANT_ID,
+          oidcSub: sub,
+          email: u.email,
+          roles: u.roles,
+          replaceRoles: false,
+        }),
       );
-      const userId = userRes.rows[0]!.id;
-      for (const role of u.roles) {
-        await pool.query(
-          `INSERT INTO chronograph.tenant_memberships (user_id, tenant_id, role)
-           VALUES ($1, $2, $3)
-           ON CONFLICT DO NOTHING`,
-          [userId, DEMO_TENANT_ID, role],
-        );
-      }
       console.log(`    Seeded user ${u.email} (sub=${sub}, roles=${u.roles.join(",")})`);
     }
 
@@ -173,26 +173,24 @@ async function main(): Promise<void> {
         clientId: "demo-worker-live",
         secret: "demo-worker-live-secret",
         queues: ["payments", "default"],
-        mode: "live",
+        mode: "live" as const,
       },
       {
         clientId: "demo-worker-shadow",
         secret: "demo-worker-shadow-secret",
         queues: ["payments", "default"],
-        mode: "shadow",
+        mode: "shadow" as const,
       },
     ];
     for (const wc of workerClients) {
-      await pool.query(
-        `INSERT INTO chronograph.worker_clients (
-           client_id, tenant_id, namespace, secret_hash, allowed_queues, allowed_queue_mode
-         ) VALUES ($1, $2, 'default', $3, $4, $5)
-         ON CONFLICT (client_id) DO UPDATE
-           SET secret_hash = EXCLUDED.secret_hash,
-               allowed_queues = EXCLUDED.allowed_queues,
-               allowed_queue_mode = EXCLUDED.allowed_queue_mode`,
-        [wc.clientId, DEMO_TENANT_ID, hashWorkerSecret(wc.secret), wc.queues, wc.mode],
-      );
+      await seedWorkerClient(pool, {
+        clientId: wc.clientId,
+        tenantId: DEMO_TENANT_ID,
+        namespace: "default",
+        allowedQueues: wc.queues,
+        allowedQueueMode: wc.mode,
+        clientSecret: wc.secret,
+      });
     }
 
     console.log("==> Seeding sample vendor-payout runs...");

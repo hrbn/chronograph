@@ -6,6 +6,9 @@
   "files": [
     "dist"
   ],
+  "bin": {
+    "chronograph-admin": "./dist/cli/admin.js"
+  },
   "exports": {
     ".": {
       "types": "./dist/lib.d.ts",
@@ -16,7 +19,8 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "start": "node dist/index.js",
-    "start:scheduler": "node dist/scheduler.js"
+    "start:scheduler": "node dist/scheduler.js",
+    "admin": "node dist/cli/admin.js"
   },
   "dependencies": {
     "@aws-sdk/client-ecs": "^3.777.0",
