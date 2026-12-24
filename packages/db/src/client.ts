@@ -56,6 +56,41 @@ export async function withTenantTx<T>(
   }
 }
 
+export type DbSessionRole = "chronograph_system" | "chronograph_migrator";
+
+const ALLOWED_SESSION_ROLES = new Set<DbSessionRole>([
+  "chronograph_system",
+  "chronograph_migrator",
+]);
+
+/**
+ * Executes a callback inside a PostgreSQL transaction under `SET LOCAL ROLE <role>`
+ * (e.g., `chronograph_system` for FORCE RLS admin writes or `chronograph_migrator` for
+ * `db_role_tenants` mutations) using the observed connection helper.
+ */
+export async function withRoleTx<T>(
+  pool: pg.Pool,
+  role: DbSessionRole,
+  fn: (client: pg.PoolClient) => Promise<T>,
+): Promise<T> {
+  if (!ALLOWED_SESSION_ROLES.has(role)) {
+    throw new Error(`Unsupported session role: ${String(role)}`);
+  }
+  const client = await connectObserved(pool);
+  try {
+    await client.query("BEGIN");
+    await client.query(`SET LOCAL ROLE ${role}`);
+    const result = await fn(client);
+    await client.query("COMMIT");
+    return result;
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
 export async function withSystemTx<T>(
   pool: pg.Pool,
   fn: (client: pg.PoolClient) => Promise<T>,

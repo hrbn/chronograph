@@ -14,7 +14,7 @@ Defined in: [worker/src/worker.ts:22](https://github.com/hrbn/chronograph/blob/m
 | ------ | ------ | ------ |
 | <a id="property-transport"></a> `transport` | [`WorkerTransport`](WorkerTransport.md) | [worker/src/worker.ts:23](https://github.com/hrbn/chronograph/blob/main/packages/worker/src/worker.ts#L23) |
 | <a id="property-queuename"></a> `queueName` | `string` | [worker/src/worker.ts:24](https://github.com/hrbn/chronograph/blob/main/packages/worker/src/worker.ts#L24) |
-| <a id="property-queuemode"></a> `queueMode?` | [`QueueMode`](../../protocol/index/type-aliases/QueueMode.md) | [worker/src/worker.ts:25](https://github.com/hrbn/chronograph/blob/main/packages/worker/src/worker.ts#L25) |
+| <a id="property-queuemode"></a> `queueMode?` | `"live"` \| `"shadow"` | [worker/src/worker.ts:25](https://github.com/hrbn/chronograph/blob/main/packages/worker/src/worker.ts#L25) |
 | <a id="property-workerid"></a> `workerId?` | `string` | [worker/src/worker.ts:26](https://github.com/hrbn/chronograph/blob/main/packages/worker/src/worker.ts#L26) |
 | <a id="property-workerbuildid"></a> `workerBuildId?` | `string` | [worker/src/worker.ts:27](https://github.com/hrbn/chronograph/blob/main/packages/worker/src/worker.ts#L27) |
 | <a id="property-workflows"></a> `workflows?` | readonly [`AnyWorkflowDefinition`](../../sdk/index/interfaces/AnyWorkflowDefinition.md)[] | [worker/src/worker.ts:28](https://github.com/hrbn/chronograph/blob/main/packages/worker/src/worker.ts#L28) |

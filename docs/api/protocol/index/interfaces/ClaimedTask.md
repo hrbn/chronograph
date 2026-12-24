@@ -16,7 +16,7 @@ Defined in: [rpc.ts:120](https://github.com/hrbn/chronograph/blob/main/packages/
 | <a id="property-tenantid"></a> `tenantId` | `string` | [rpc.ts:122](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/rpc.ts#L122) |
 | <a id="property-namespace"></a> `namespace` | `string` | [rpc.ts:123](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/rpc.ts#L123) |
 | <a id="property-queuename"></a> `queueName` | `string` | [rpc.ts:124](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/rpc.ts#L124) |
-| <a id="property-queuemode"></a> `queueMode` | [`QueueMode`](../type-aliases/QueueMode.md) | [rpc.ts:125](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/rpc.ts#L125) |
+| <a id="property-queuemode"></a> `queueMode` | `"live"` \| `"shadow"` | [rpc.ts:125](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/rpc.ts#L125) |
 | <a id="property-tasktype"></a> `taskType` | [`TaskType`](../type-aliases/TaskType.md) | [rpc.ts:126](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/rpc.ts#L126) |
 | <a id="property-runid"></a> `runId` | `string` | [rpc.ts:127](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/rpc.ts#L127) |
 | <a id="property-workflowname"></a> `workflowName` | `string` | [rpc.ts:128](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/rpc.ts#L128) |

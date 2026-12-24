@@ -14,7 +14,7 @@ function toSerializedErrorEnvelope(
 ): object;
 ```
 
-Defined in: [errors.ts:177](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/errors.ts#L177)
+Defined in: [errors.ts:187](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/errors.ts#L187)
 
 ## Parameters
 

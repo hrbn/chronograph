@@ -10,4 +10,4 @@
 type ApprovalDecision = "APPROVED" | "REJECTED";
 ```
 
-Defined in: [events.ts:21](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/events.ts#L21)
+Defined in: [events.ts:22](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/events.ts#L22)

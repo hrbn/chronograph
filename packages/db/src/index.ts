@@ -1,4 +1,5 @@
 export * from "./client.js";
+export * from "./secrets.js";
 export * from "./types.js";
 export * from "./migrate.js";
 export * from "./repositories/events.js";
@@ -10,4 +11,5 @@ export * from "./repositories/task-settlement.js";
 export * from "./repositories/timers.js";
 export * from "./repositories/approvals.js";
 export * from "./repositories/auth.js";
+export * from "./repositories/admin.js";
 export * from "./repositories/forks.js";

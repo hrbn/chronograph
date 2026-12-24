@@ -15,7 +15,8 @@ export type WorkflowRunStatus =
   | "CONTINUED_AS_NEW"
   | "QUARANTINED_NONDETERMINISM";
 
-export type QueueMode = "live" | "shadow";
+export const QUEUE_MODES = ["live", "shadow"] as const;
+export type QueueMode = (typeof QUEUE_MODES)[number];
 export type TaskType = "WORKFLOW_TURN" | "ACTIVITY";
 export type TimerKind = "SLEEP" | "APPROVAL_TIMEOUT" | "SIGNAL_TIMEOUT";
 export type ApprovalDecision = "APPROVED" | "REJECTED";
