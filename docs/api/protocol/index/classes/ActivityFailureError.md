@@ -6,7 +6,7 @@
 
 # Class: ActivityFailureError
 
-Defined in: [errors.ts:51](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/errors.ts#L51)
+Defined in: [errors.ts:51](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/errors.ts#L51)
 
 ## Extends
 
@@ -20,7 +20,7 @@ Defined in: [errors.ts:51](https://github.com/hrbn/workflow-engine/blob/main/pac
 new ActivityFailureError(message, opts): ActivityFailureError;
 ```
 
-Defined in: [errors.ts:55](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/errors.ts#L55)
+Defined in: [errors.ts:55](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/errors.ts#L55)
 
 #### Parameters
 
@@ -45,11 +45,11 @@ Defined in: [errors.ts:55](https://github.com/hrbn/workflow-engine/blob/main/pac
 
 | Property | Modifier | Type | Inherited from | Defined in |
 | ------ | ------ | ------ | ------ | ------ |
-| <a id="property-code"></a> `code` | `readonly` | `string` | [`ChronographError`](ChronographError.md).[`code`](ChronographError.md#property-code) | [errors.ts:11](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/errors.ts#L11) |
-| <a id="property-retryable"></a> `retryable` | `readonly` | `boolean` | [`ChronographError`](ChronographError.md).[`retryable`](ChronographError.md#property-retryable) | [errors.ts:12](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/errors.ts#L12) |
-| <a id="property-details"></a> `details?` | `readonly` | `Record`\<`string`, `unknown`\> | [`ChronographError`](ChronographError.md).[`details`](ChronographError.md#property-details) | [errors.ts:13](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/errors.ts#L13) |
-| <a id="property-activityname"></a> `activityName` | `readonly` | `string` | - | [errors.ts:52](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/errors.ts#L52) |
-| <a id="property-attempt"></a> `attempt` | `readonly` | `number` | - | [errors.ts:53](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/errors.ts#L53) |
+| <a id="property-code"></a> `code` | `readonly` | `string` | [`ChronographError`](ChronographError.md).[`code`](ChronographError.md#property-code) | [errors.ts:11](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/errors.ts#L11) |
+| <a id="property-retryable"></a> `retryable` | `readonly` | `boolean` | [`ChronographError`](ChronographError.md).[`retryable`](ChronographError.md#property-retryable) | [errors.ts:12](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/errors.ts#L12) |
+| <a id="property-details"></a> `details?` | `readonly` | `Record`\<`string`, `unknown`\> | [`ChronographError`](ChronographError.md).[`details`](ChronographError.md#property-details) | [errors.ts:13](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/errors.ts#L13) |
+| <a id="property-activityname"></a> `activityName` | `readonly` | `string` | - | [errors.ts:52](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/errors.ts#L52) |
+| <a id="property-attempt"></a> `attempt` | `readonly` | `number` | - | [errors.ts:53](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/errors.ts#L53) |
 
 ## Methods
 
@@ -59,7 +59,7 @@ Defined in: [errors.ts:55](https://github.com/hrbn/workflow-engine/blob/main/pac
 toEnvelope(): SerializedErrorEnvelope;
 ```
 
-Defined in: [errors.ts:28](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/errors.ts#L28)
+Defined in: [errors.ts:28](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/errors.ts#L28)
 
 #### Returns
 

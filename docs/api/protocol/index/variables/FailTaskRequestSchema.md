@@ -22,4 +22,4 @@ const FailTaskRequestSchema: ZodObject<{
 }, $strip>;
 ```
 
-Defined in: [rpc.ts:208](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/rpc.ts#L208)
+Defined in: [rpc.ts:208](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/rpc.ts#L208)

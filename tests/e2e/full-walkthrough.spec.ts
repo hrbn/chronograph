@@ -101,8 +101,9 @@ test.describe("Chronograph Full-Stack Floci Walkthrough (OIDC, Passkey, Fork-fro
     await expect(killBtn).toBeVisible({ timeout: 20_000 });
     await killBtn.click();
     await page.getByRole("button", { name: "Confirm Kill" }).click();
-    await expect(page.getByText(/Sent ECS.*StopTask/i)).toBeVisible();
-    await expect(page.getByText(/Replacement worker|surviving worker/i)).toBeVisible({
+    const killStatusBanner = page.locator(".banner-info", { hasText: /Sent ECS.*StopTask/i });
+    await expect(killStatusBanner).toBeVisible();
+    await expect(killStatusBanner.getByText(/Replacement worker|surviving worker/i)).toBeVisible({
       timeout: 20_000,
     });
 

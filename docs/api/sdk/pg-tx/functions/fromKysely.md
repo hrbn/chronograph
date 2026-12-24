@@ -10,7 +10,7 @@
 function fromKysely(trx): SqlExecutor;
 ```
 
-Defined in: [sdk/src/pg-tx.ts:32](https://github.com/hrbn/workflow-engine/blob/main/packages/sdk/src/pg-tx.ts#L32)
+Defined in: [sdk/src/pg-tx.ts:32](https://github.com/hrbn/chronograph/blob/main/packages/sdk/src/pg-tx.ts#L32)
 
 ## Parameters
 

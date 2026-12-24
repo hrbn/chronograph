@@ -279,8 +279,10 @@ export function registerOidcRoutes(app: FastifyInstance, deps: OidcRoutesDeps): 
       authenticated: true,
       userId: principal.userId,
       tenantId: principal.tenantId,
+      actorId: principal.actorId,
       email: principal.email,
       roles: principal.roles,
+      authMethod: principal.authMethod,
     };
   });
 }

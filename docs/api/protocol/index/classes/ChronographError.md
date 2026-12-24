@@ -6,7 +6,7 @@
 
 # Class: ChronographError
 
-Defined in: [errors.ts:10](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/errors.ts#L10)
+Defined in: [errors.ts:10](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/errors.ts#L10)
 
 ## Extends
 
@@ -32,7 +32,7 @@ Defined in: [errors.ts:10](https://github.com/hrbn/workflow-engine/blob/main/pac
 new ChronographError(message, opts): ChronographError;
 ```
 
-Defined in: [errors.ts:15](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/errors.ts#L15)
+Defined in: [errors.ts:15](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/errors.ts#L15)
 
 #### Parameters
 
@@ -56,9 +56,9 @@ Defined in: [errors.ts:15](https://github.com/hrbn/workflow-engine/blob/main/pac
 
 | Property | Modifier | Type | Defined in |
 | ------ | ------ | ------ | ------ |
-| <a id="property-code"></a> `code` | `readonly` | `string` | [errors.ts:11](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/errors.ts#L11) |
-| <a id="property-retryable"></a> `retryable` | `readonly` | `boolean` | [errors.ts:12](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/errors.ts#L12) |
-| <a id="property-details"></a> `details?` | `readonly` | `Record`\<`string`, `unknown`\> | [errors.ts:13](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/errors.ts#L13) |
+| <a id="property-code"></a> `code` | `readonly` | `string` | [errors.ts:11](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/errors.ts#L11) |
+| <a id="property-retryable"></a> `retryable` | `readonly` | `boolean` | [errors.ts:12](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/errors.ts#L12) |
+| <a id="property-details"></a> `details?` | `readonly` | `Record`\<`string`, `unknown`\> | [errors.ts:13](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/errors.ts#L13) |
 
 ## Methods
 
@@ -68,7 +68,7 @@ Defined in: [errors.ts:15](https://github.com/hrbn/workflow-engine/blob/main/pac
 toEnvelope(): SerializedErrorEnvelope;
 ```
 
-Defined in: [errors.ts:28](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/errors.ts#L28)
+Defined in: [errors.ts:28](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/errors.ts#L28)
 
 #### Returns
 

@@ -10,4 +10,4 @@
 const MAX_OPEN_SEQ: 2147483647 = 2_147_483_647;
 ```
 
-Defined in: [events.ts:142](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/events.ts#L142)
+Defined in: [events.ts:142](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/events.ts#L142)

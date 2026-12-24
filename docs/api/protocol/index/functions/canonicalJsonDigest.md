@@ -10,7 +10,7 @@
 function canonicalJsonDigest(payload): Uint8Array;
 ```
 
-Defined in: [codec.ts:357](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/codec.ts#L357)
+Defined in: [codec.ts:357](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/codec.ts#L357)
 
 ## Parameters
 

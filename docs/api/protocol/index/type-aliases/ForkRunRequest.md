@@ -10,4 +10,4 @@
 type ForkRunRequest = z.infer<typeof ForkRunRequestSchema>;
 ```
 
-Defined in: [rpc.ts:293](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/rpc.ts#L293)
+Defined in: [rpc.ts:293](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/rpc.ts#L293)

@@ -10,7 +10,7 @@
 function isUuid(value): boolean;
 ```
 
-Defined in: [events.ts:138](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/events.ts#L138)
+Defined in: [events.ts:138](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/events.ts#L138)
 
 ## Parameters
 

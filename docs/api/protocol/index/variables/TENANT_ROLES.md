@@ -10,4 +10,4 @@
 const TENANT_ROLES: readonly ["viewer", "operator", "finance_approver", "tenant_admin"];
 ```
 
-Defined in: [events.ts:126](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/events.ts#L126)
+Defined in: [events.ts:126](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/events.ts#L126)

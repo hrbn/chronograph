@@ -18,7 +18,7 @@ function signalWorkflowInTx(
 }>;
 ```
 
-Defined in: [sdk/src/pg-tx.ts:100](https://github.com/hrbn/workflow-engine/blob/main/packages/sdk/src/pg-tx.ts#L100)
+Defined in: [sdk/src/pg-tx.ts:100](https://github.com/hrbn/chronograph/blob/main/packages/sdk/src/pg-tx.ts#L100)
 
 Sends a workflow signal inside the caller's existing PostgreSQL transaction via
 SECURITY DEFINER function `chronograph.signal_run_v1` (lock-free pending_signals inbox).

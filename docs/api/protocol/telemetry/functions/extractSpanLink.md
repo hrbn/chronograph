@@ -10,7 +10,7 @@
 function extractSpanLink(traceContext): Link | null;
 ```
 
-Defined in: [telemetry/tracing.ts:47](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/telemetry/tracing.ts#L47)
+Defined in: [telemetry/tracing.ts:47](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/telemetry/tracing.ts#L47)
 
 ## Parameters
 

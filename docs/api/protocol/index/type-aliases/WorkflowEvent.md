@@ -121,4 +121,4 @@ type WorkflowEvent =
 }>;
 ```
 
-Defined in: [events.ts:71](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/events.ts#L71)
+Defined in: [events.ts:71](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/events.ts#L71)

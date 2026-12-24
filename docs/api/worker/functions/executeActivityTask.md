@@ -10,7 +10,7 @@
 function executeActivityTask(opts): Promise<void>;
 ```
 
-Defined in: [worker/src/activity-runner.ts:58](https://github.com/hrbn/workflow-engine/blob/main/packages/worker/src/activity-runner.ts#L58)
+Defined in: [worker/src/activity-runner.ts:58](https://github.com/hrbn/chronograph/blob/main/packages/worker/src/activity-runner.ts#L58)
 
 ## Parameters
 

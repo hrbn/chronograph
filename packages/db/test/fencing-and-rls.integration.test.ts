@@ -47,15 +47,17 @@ describe("@chronograph/db fencing, immutability, RLS, and forks (PostgreSQL 17)"
     const baseUrl = container.getConnectionUri();
     adminPool = createPgPool(baseUrl, 5);
     await runMigrations(adminPool);
+    await adminPool.query("ALTER ROLE chronograph_api WITH LOGIN PASSWORD 'api_test_pass'");
+    await adminPool.query("ALTER ROLE chronograph_system WITH LOGIN PASSWORD 'sys_test_pass'");
 
     const apiUrl = new URL(baseUrl);
     apiUrl.username = "chronograph_api";
-    apiUrl.password = "chronograph_api_dev";
+    apiUrl.password = "api_test_pass";
     apiPool = createPgPool(apiUrl.toString(), 10);
 
     const sysUrl = new URL(baseUrl);
     sysUrl.username = "chronograph_system";
-    sysUrl.password = "chronograph_system_dev";
+    sysUrl.password = "sys_test_pass";
     systemPool = createPgPool(sysUrl.toString(), 10);
 
     const aRes = await adminPool.query<{ id: string }>(

@@ -6,7 +6,7 @@
 
 # Class: NonRetryableError
 
-Defined in: [errors.ts:41](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/errors.ts#L41)
+Defined in: [errors.ts:41](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/errors.ts#L41)
 
 ## Extends
 
@@ -20,7 +20,7 @@ Defined in: [errors.ts:41](https://github.com/hrbn/workflow-engine/blob/main/pac
 new NonRetryableError(message, details?): NonRetryableError;
 ```
 
-Defined in: [errors.ts:42](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/errors.ts#L42)
+Defined in: [errors.ts:42](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/errors.ts#L42)
 
 #### Parameters
 
@@ -41,9 +41,9 @@ Defined in: [errors.ts:42](https://github.com/hrbn/workflow-engine/blob/main/pac
 
 | Property | Modifier | Type | Inherited from | Defined in |
 | ------ | ------ | ------ | ------ | ------ |
-| <a id="property-code"></a> `code` | `readonly` | `string` | [`ChronographError`](ChronographError.md).[`code`](ChronographError.md#property-code) | [errors.ts:11](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/errors.ts#L11) |
-| <a id="property-retryable"></a> `retryable` | `readonly` | `boolean` | [`ChronographError`](ChronographError.md).[`retryable`](ChronographError.md#property-retryable) | [errors.ts:12](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/errors.ts#L12) |
-| <a id="property-details"></a> `details?` | `readonly` | `Record`\<`string`, `unknown`\> | [`ChronographError`](ChronographError.md).[`details`](ChronographError.md#property-details) | [errors.ts:13](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/errors.ts#L13) |
+| <a id="property-code"></a> `code` | `readonly` | `string` | [`ChronographError`](ChronographError.md).[`code`](ChronographError.md#property-code) | [errors.ts:11](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/errors.ts#L11) |
+| <a id="property-retryable"></a> `retryable` | `readonly` | `boolean` | [`ChronographError`](ChronographError.md).[`retryable`](ChronographError.md#property-retryable) | [errors.ts:12](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/errors.ts#L12) |
+| <a id="property-details"></a> `details?` | `readonly` | `Record`\<`string`, `unknown`\> | [`ChronographError`](ChronographError.md).[`details`](ChronographError.md#property-details) | [errors.ts:13](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/errors.ts#L13) |
 
 ## Methods
 
@@ -53,7 +53,7 @@ Defined in: [errors.ts:42](https://github.com/hrbn/workflow-engine/blob/main/pac
 toEnvelope(): SerializedErrorEnvelope;
 ```
 
-Defined in: [errors.ts:28](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/errors.ts#L28)
+Defined in: [errors.ts:28](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/errors.ts#L28)
 
 #### Returns
 

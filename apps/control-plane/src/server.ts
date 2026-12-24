@@ -10,9 +10,9 @@ import { createPgPool, setDbPoolWaitObserver } from "@chronograph/db";
 import { createChronographMetrics, type ChronographMetrics } from "@chronograph/protocol/telemetry";
 import type { ControlPlaneConfig } from "./config.js";
 import {
-  createSessionAndRbacResolver,
-  SESSION_COOKIE_NAME,
-  verifySessionToken,
+  createAuthResolvers,
+  hasAuthCredential,
+  parseBearerHeader,
   type PrincipalResolver,
 } from "./plugins/csrf-rbac.js";
 import { createWorkerAuthVerifier, type WorkerAuthVerifier } from "./plugins/worker-auth.js";
@@ -21,6 +21,7 @@ import { registerDemoChaosRoutes, type EcsChaosClient } from "./routes/demo-chao
 import { registerForkRoutes } from "./routes/forks.js";
 import { registerHealthRoutes } from "./routes/health.js";
 import { registerJwksRoutes } from "./routes/jwks.js";
+import { registerOAuthRoutes } from "./routes/oauth.js";
 import { registerOidcRoutes } from "./routes/oidc.js";
 import { registerRunsRoutes } from "./routes/runs.js";
 import { registerSseRoutes } from "./routes/sse.js";
@@ -88,9 +89,14 @@ export async function buildControlPlaneServer(deps: ControlPlaneServerDeps): Pro
   const rateLimiter = new SlidingWindowRateLimiter(redis);
   const wakeupBus = deps.wakeupBus ?? createWakeupBus(redis);
   const verifyWorker = deps.verifyWorker ?? createWorkerAuthVerifier(deps.config, jwtIssuer);
-  const resolvePrincipal =
-    deps.resolvePrincipal ??
-    createSessionAndRbacResolver({ config: deps.config, apiPool, metrics });
+  const authResolvers = createAuthResolvers({
+    config: deps.config,
+    apiPool,
+    metrics,
+    jwtIssuer,
+  });
+  const resolveRateLimitTenant = authResolvers.resolveRateLimitTenant;
+  const resolvePrincipal: PrincipalResolver = deps.resolvePrincipal ?? authResolvers.resolvePrincipal;
 
   const webauthn = new WebAuthnService({
     rpName: deps.config.WEBAUTHN_RP_NAME,
@@ -104,7 +110,36 @@ export async function buildControlPlaneServer(deps: ControlPlaneServerDeps): Pro
 
   await app.register(cookie);
 
-  // Per-tenant / per-IP sliding-window API rate limiting via @fastify/rate-limit backed by
+  // Routes that use their own authentication / rate-limiting (worker RPC, worker token exchange,
+  // HMAC webhooks, OAuth2 token exchange, and non-/v1/ health/metrics/SPA routes) must NEVER run
+  // API key / OAuth2 Bearer authentication in Stage 1 or Stage 2 keyGenerator.
+  const isApiAuthExcludedRoute = (url: string): boolean =>
+    !url.startsWith("/v1/") ||
+    url.startsWith("/v1/worker/") ||
+    url.startsWith("/v1/webhooks/") ||
+    url.startsWith("/v1/oauth/");
+
+  // Stage 1: Early pre-auth IP ceiling specifically for `/v1/` requests carrying `Bearer chg_...`
+  // API keys BEFORE `@fastify/rate-limit`'s keyGenerator or route handlers invoke scrypt.
+  app.addHook("onRequest", async (req, reply) => {
+    if (isApiAuthExcludedRoute(req.url)) {
+      return;
+    }
+    const bearer = parseBearerHeader(req.headers.authorization);
+    if (bearer.kind === "token" && bearer.token.startsWith("chg_")) {
+      const ipCap = deps.config.RATE_LIMIT_API_PER_MIN * 2;
+      const rl = await rateLimiter.increment(`api-key:ip:${req.ip}`, 60_000, ipCap);
+      if (rl.current > ipCap) {
+        reply.header("retry-after", String(Math.ceil(rl.ttl / 1000)));
+        return reply.code(429).send({
+          statusCode: 429,
+          error: "API rate limit exceeded",
+        });
+      }
+    }
+  });
+
+  // Stage 2: Per-tenant / per-IP sliding-window API rate limiting via @fastify/rate-limit backed by
   // Redis ZSETs with automatic bounded in-memory fallback when Redis is degraded.
   await app.register(rateLimit, {
     global: true,
@@ -120,16 +155,21 @@ export async function buildControlPlaneServer(deps: ControlPlaneServerDeps): Pro
       );
     },
     keyGenerator: async (req) => {
-      let tenantKey: string | null = null;
-      const sessionCookie = req.cookies?.[SESSION_COOKIE_NAME];
-      if (sessionCookie) {
-        const claims = await verifySessionToken(deps.config.CHRONOGRAPH_SESSION_SECRET, sessionCookie);
-        if (claims) tenantKey = claims.tenantId;
-      } else if (deps.config.CHRONOGRAPH_AUTH_MODE === "dev") {
-        const hdr = req.headers["x-chronograph-tenant-id"];
-        if (typeof hdr === "string" && hdr.length > 0) tenantKey = hdr;
+      // @fastify/rate-limit v11 invokes keyGenerator BEFORE allowList; skip API authentication
+      // on excluded routes so worker JWTs / non-API routes never trigger API auth or scrypt.
+      if (isApiAuthExcludedRoute(req.url)) {
+        return `api:ip:${req.ip}`;
       }
-      return tenantKey ? `api:tenant:${tenantKey}` : `api:ip:${req.ip}`;
+      // Only resolve tenant identity when a credential is present so public `/v1/*` routes
+      // never pollute MISSING_SESSION metrics, and keep session membership DB queries behind
+      // the rate limiter.
+      if (hasAuthCredential(req, deps.config.CHRONOGRAPH_AUTH_MODE)) {
+        const tenantId = await resolveRateLimitTenant(req);
+        if (tenantId) {
+          return `api:tenant:${tenantId}`;
+        }
+      }
+      return `api:ip:${req.ip}`;
     },
     errorResponseBuilder: (_req, ctx) => ({
       statusCode: ctx.statusCode,
@@ -140,6 +180,12 @@ export async function buildControlPlaneServer(deps: ControlPlaneServerDeps): Pro
   registerHealthRoutes(app, { apiPool, metrics, jwtIssuer });
   registerJwksRoutes(app, jwtIssuer);
   registerWorkerAuthRoutes(app, { apiPool, jwtIssuer, metrics });
+  registerOAuthRoutes(app, {
+    apiPool,
+    jwtIssuer,
+    metrics,
+    tokenTtlSeconds: deps.config.OAUTH_TOKEN_TTL_SECONDS,
+  });
   registerWorkerRpcRoutes(app, { apiPool, verifyWorker, wakeupBus, metrics });
   registerOidcRoutes(app, { config: deps.config, apiPool, metrics, resolvePrincipal });
   registerWebhookRoutes(app, {

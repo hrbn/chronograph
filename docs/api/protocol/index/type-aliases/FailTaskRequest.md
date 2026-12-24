@@ -10,4 +10,4 @@
 type FailTaskRequest = z.infer<typeof FailTaskRequestSchema>;
 ```
 
-Defined in: [rpc.ts:215](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/rpc.ts#L215)
+Defined in: [rpc.ts:215](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/rpc.ts#L215)
