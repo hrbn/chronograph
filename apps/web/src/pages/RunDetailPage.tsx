@@ -12,6 +12,7 @@ import {
   middleTruncate,
   runStatusBadgeClass,
 } from "../lib/format";
+import { useUiConfig } from "../lib/useUiConfig";
 
 export function RunDetailPage() {
   const { runId } = useParams({ from: "/runs/$runId" });
@@ -22,10 +23,7 @@ export function RunDetailPage() {
   const [forkTargetEvent, setForkTargetEvent] = useState<WorkflowEvent | null>(null);
   const [showDiff, setShowDiff] = useState(false);
 
-  const uiConfig = useQuery({
-    queryKey: ["ui-config"],
-    queryFn: () => api.getUiConfig(),
-  });
+  const uiConfigQuery = useUiConfig();
 
   const runQuery = useQuery({
     queryKey: ["run", runId],
@@ -211,7 +209,7 @@ export function RunDetailPage() {
 
       <TimeTravelScrubber
         events={liveEvents}
-        jaegerUiUrl={uiConfig.data?.jaegerUiUrl ?? "http://localhost:16686"}
+        jaegerUiUrl={uiConfigQuery.data?.jaegerUiUrl ?? "http://localhost:16686"}
         onForkFromEvent={(ev) => setForkTargetEvent(ev)}
       />
 
