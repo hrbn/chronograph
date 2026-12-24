@@ -10,7 +10,7 @@
 function defineActivity<TInput, TOutput>(opts): ActivityDefinition<TInput, TOutput>;
 ```
 
-Defined in: [sdk/src/define.ts:42](https://github.com/hrbn/workflow-engine/blob/main/packages/sdk/src/define.ts#L42)
+Defined in: [sdk/src/define.ts:42](https://github.com/hrbn/chronograph/blob/main/packages/sdk/src/define.ts#L42)
 
 ## Type Parameters
 

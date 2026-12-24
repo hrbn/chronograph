@@ -90,4 +90,4 @@ const CompleteTaskRequestSchema: ZodDiscriminatedUnion<[ZodObject<{
 }, $strip>], "taskType">;
 ```
 
-Defined in: [rpc.ts:199](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/rpc.ts#L199)
+Defined in: [rpc.ts:199](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/rpc.ts#L199)

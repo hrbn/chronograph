@@ -15,7 +15,7 @@ function withLinkedSpan<T>(
 ): Promise<T>;
 ```
 
-Defined in: [telemetry/tracing.ts:57](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/telemetry/tracing.ts#L57)
+Defined in: [telemetry/tracing.ts:57](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/telemetry/tracing.ts#L57)
 
 ## Type Parameters
 

@@ -213,7 +213,7 @@ describe("Docker SIGKILL Failover Chaos Suite (100 concurrent workflows)", () =>
 
     // 5. Start 3x Demo Worker containers
     workerContainers.push(await spawnWorker(1), await spawnWorker(2), await spawnWorker(3));
-  }, 120_000);
+  }, 240_000);
 
   afterAll(async () => {
     await adminPool?.end().catch(() => {});

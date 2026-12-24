@@ -6,7 +6,7 @@
 
 # Interface: WorkerTransport
 
-Defined in: [worker/src/transport.ts:15](https://github.com/hrbn/workflow-engine/blob/main/packages/worker/src/transport.ts#L15)
+Defined in: [worker/src/transport.ts:15](https://github.com/hrbn/chronograph/blob/main/packages/worker/src/transport.ts#L15)
 
 ## Methods
 
@@ -16,7 +16,7 @@ Defined in: [worker/src/transport.ts:15](https://github.com/hrbn/workflow-engine
 claimTasks(req): Promise<ClaimTasksResponse>;
 ```
 
-Defined in: [worker/src/transport.ts:16](https://github.com/hrbn/workflow-engine/blob/main/packages/worker/src/transport.ts#L16)
+Defined in: [worker/src/transport.ts:16](https://github.com/hrbn/chronograph/blob/main/packages/worker/src/transport.ts#L16)
 
 #### Parameters
 
@@ -42,7 +42,7 @@ Defined in: [worker/src/transport.ts:16](https://github.com/hrbn/workflow-engine
 getRunEvents(runId, afterSeq?): Promise<RunEventsResponse>;
 ```
 
-Defined in: [worker/src/transport.ts:17](https://github.com/hrbn/workflow-engine/blob/main/packages/worker/src/transport.ts#L17)
+Defined in: [worker/src/transport.ts:17](https://github.com/hrbn/chronograph/blob/main/packages/worker/src/transport.ts#L17)
 
 #### Parameters
 
@@ -66,7 +66,7 @@ heartbeatTask(taskId, req): Promise<{
 }>;
 ```
 
-Defined in: [worker/src/transport.ts:18](https://github.com/hrbn/workflow-engine/blob/main/packages/worker/src/transport.ts#L18)
+Defined in: [worker/src/transport.ts:18](https://github.com/hrbn/chronograph/blob/main/packages/worker/src/transport.ts#L18)
 
 #### Parameters
 
@@ -96,7 +96,7 @@ completeTask(taskId, req): Promise<{
 }>;
 ```
 
-Defined in: [worker/src/transport.ts:19](https://github.com/hrbn/workflow-engine/blob/main/packages/worker/src/transport.ts#L19)
+Defined in: [worker/src/transport.ts:19](https://github.com/hrbn/chronograph/blob/main/packages/worker/src/transport.ts#L19)
 
 #### Parameters
 
@@ -122,7 +122,7 @@ failTask(taskId, req): Promise<{
 }>;
 ```
 
-Defined in: [worker/src/transport.ts:20](https://github.com/hrbn/workflow-engine/blob/main/packages/worker/src/transport.ts#L20)
+Defined in: [worker/src/transport.ts:20](https://github.com/hrbn/chronograph/blob/main/packages/worker/src/transport.ts#L20)
 
 #### Parameters
 
@@ -157,7 +157,7 @@ releaseTask(taskId, req): Promise<{
 }>;
 ```
 
-Defined in: [worker/src/transport.ts:21](https://github.com/hrbn/workflow-engine/blob/main/packages/worker/src/transport.ts#L21)
+Defined in: [worker/src/transport.ts:21](https://github.com/hrbn/chronograph/blob/main/packages/worker/src/transport.ts#L21)
 
 #### Parameters
 
@@ -181,7 +181,7 @@ Defined in: [worker/src/transport.ts:21](https://github.com/hrbn/workflow-engine
 close(): Promise<void>;
 ```
 
-Defined in: [worker/src/transport.ts:22](https://github.com/hrbn/workflow-engine/blob/main/packages/worker/src/transport.ts#L22)
+Defined in: [worker/src/transport.ts:22](https://github.com/hrbn/chronograph/blob/main/packages/worker/src/transport.ts#L22)
 
 #### Returns
 

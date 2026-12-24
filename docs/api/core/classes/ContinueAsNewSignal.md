@@ -6,7 +6,7 @@
 
 # Class: ContinueAsNewSignal
 
-Defined in: [core/src/context.ts:42](https://github.com/hrbn/workflow-engine/blob/main/packages/core/src/context.ts#L42)
+Defined in: [core/src/context.ts:42](https://github.com/hrbn/chronograph/blob/main/packages/core/src/context.ts#L42)
 
 ## Constructors
 
@@ -16,7 +16,7 @@ Defined in: [core/src/context.ts:42](https://github.com/hrbn/workflow-engine/blo
 new ContinueAsNewSignal(nextInput): ContinueAsNewSignal;
 ```
 
-Defined in: [core/src/context.ts:44](https://github.com/hrbn/workflow-engine/blob/main/packages/core/src/context.ts#L44)
+Defined in: [core/src/context.ts:44](https://github.com/hrbn/chronograph/blob/main/packages/core/src/context.ts#L44)
 
 #### Parameters
 
@@ -32,4 +32,4 @@ Defined in: [core/src/context.ts:44](https://github.com/hrbn/workflow-engine/blo
 
 | Property | Modifier | Type | Defined in |
 | ------ | ------ | ------ | ------ |
-| <a id="property-nextinput"></a> `nextInput` | `readonly` | `unknown` | [core/src/context.ts:43](https://github.com/hrbn/workflow-engine/blob/main/packages/core/src/context.ts#L43) |
+| <a id="property-nextinput"></a> `nextInput` | `readonly` | `unknown` | [core/src/context.ts:43](https://github.com/hrbn/chronograph/blob/main/packages/core/src/context.ts#L43) |

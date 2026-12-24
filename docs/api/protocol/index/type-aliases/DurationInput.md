@@ -16,4 +16,4 @@ type DurationInput =
   | `${number}d`;
 ```
 
-Defined in: [workflow.ts:19](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/workflow.ts#L19)
+Defined in: [workflow.ts:19](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/workflow.ts#L19)

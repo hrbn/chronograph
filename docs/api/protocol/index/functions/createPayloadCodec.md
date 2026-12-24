@@ -10,7 +10,7 @@
 function createPayloadCodec(maxUtf8Bytes?): PayloadCodec;
 ```
 
-Defined in: [codec.ts:162](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/codec.ts#L162)
+Defined in: [codec.ts:162](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/codec.ts#L162)
 
 ## Parameters
 

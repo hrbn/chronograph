@@ -10,7 +10,7 @@
 function getTracer(name?): Tracer;
 ```
 
-Defined in: [telemetry/tracing.ts:33](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/telemetry/tracing.ts#L33)
+Defined in: [telemetry/tracing.ts:33](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/telemetry/tracing.ts#L33)
 
 ## Parameters
 

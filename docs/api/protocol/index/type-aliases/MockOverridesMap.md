@@ -12,4 +12,4 @@ type MockOverridesMap = Record<string,
 | ActivityMockSpec[]>;
 ```
 
-Defined in: [rpc.ts:118](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/rpc.ts#L118)
+Defined in: [rpc.ts:118](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/rpc.ts#L118)

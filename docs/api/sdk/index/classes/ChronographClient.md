@@ -6,7 +6,7 @@
 
 # Class: ChronographClient
 
-Defined in: [sdk/src/client.ts:120](https://github.com/hrbn/workflow-engine/blob/main/packages/sdk/src/client.ts#L120)
+Defined in: [sdk/src/client.ts:159](https://github.com/hrbn/chronograph/blob/main/packages/sdk/src/client.ts#L159)
 
 ## Constructors
 
@@ -16,7 +16,7 @@ Defined in: [sdk/src/client.ts:120](https://github.com/hrbn/workflow-engine/blob
 new ChronographClient(opts): ChronographClient;
 ```
 
-Defined in: [sdk/src/client.ts:127](https://github.com/hrbn/workflow-engine/blob/main/packages/sdk/src/client.ts#L127)
+Defined in: [sdk/src/client.ts:166](https://github.com/hrbn/chronograph/blob/main/packages/sdk/src/client.ts#L166)
 
 #### Parameters
 
@@ -36,7 +36,7 @@ Defined in: [sdk/src/client.ts:127](https://github.com/hrbn/workflow-engine/blob
 close(): void;
 ```
 
-Defined in: [sdk/src/client.ts:158](https://github.com/hrbn/workflow-engine/blob/main/packages/sdk/src/client.ts#L158)
+Defined in: [sdk/src/client.ts:196](https://github.com/hrbn/chronograph/blob/main/packages/sdk/src/client.ts#L196)
 
 Stops any background OAuth2 token refresh timer.
 
@@ -59,7 +59,7 @@ start<TInput, TOutput>(
 }>;
 ```
 
-Defined in: [sdk/src/client.ts:162](https://github.com/hrbn/workflow-engine/blob/main/packages/sdk/src/client.ts#L162)
+Defined in: [sdk/src/client.ts:200](https://github.com/hrbn/chronograph/blob/main/packages/sdk/src/client.ts#L200)
 
 #### Type Parameters
 
@@ -104,7 +104,7 @@ signal(
 }>;
 ```
 
-Defined in: [sdk/src/client.ts:192](https://github.com/hrbn/workflow-engine/blob/main/packages/sdk/src/client.ts#L192)
+Defined in: [sdk/src/client.ts:230](https://github.com/hrbn/chronograph/blob/main/packages/sdk/src/client.ts#L230)
 
 #### Parameters
 
@@ -132,7 +132,7 @@ Defined in: [sdk/src/client.ts:192](https://github.com/hrbn/workflow-engine/blob
 getRun(runId): Promise<WorkflowRunSummary>;
 ```
 
-Defined in: [sdk/src/client.ts:213](https://github.com/hrbn/workflow-engine/blob/main/packages/sdk/src/client.ts#L213)
+Defined in: [sdk/src/client.ts:251](https://github.com/hrbn/chronograph/blob/main/packages/sdk/src/client.ts#L251)
 
 #### Parameters
 
@@ -152,7 +152,7 @@ Defined in: [sdk/src/client.ts:213](https://github.com/hrbn/workflow-engine/blob
 cancel(runId, reason): Promise<void>;
 ```
 
-Defined in: [sdk/src/client.ts:222](https://github.com/hrbn/workflow-engine/blob/main/packages/sdk/src/client.ts#L222)
+Defined in: [sdk/src/client.ts:260](https://github.com/hrbn/chronograph/blob/main/packages/sdk/src/client.ts#L260)
 
 #### Parameters
 
@@ -173,7 +173,7 @@ Defined in: [sdk/src/client.ts:222](https://github.com/hrbn/workflow-engine/blob
 unquarantine(runId, reason): Promise<void>;
 ```
 
-Defined in: [sdk/src/client.ts:232](https://github.com/hrbn/workflow-engine/blob/main/packages/sdk/src/client.ts#L232)
+Defined in: [sdk/src/client.ts:270](https://github.com/hrbn/chronograph/blob/main/packages/sdk/src/client.ts#L270)
 
 #### Parameters
 

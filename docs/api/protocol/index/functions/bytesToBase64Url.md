@@ -10,7 +10,7 @@
 function bytesToBase64Url(bytes): string;
 ```
 
-Defined in: [codec.ts:341](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/codec.ts#L341)
+Defined in: [codec.ts:341](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/codec.ts#L341)
 
 ## Parameters
 

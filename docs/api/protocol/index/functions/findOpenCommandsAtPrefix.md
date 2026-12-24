@@ -10,7 +10,7 @@
 function findOpenCommandsAtPrefix(events): string[];
 ```
 
-Defined in: [events.ts:177](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/events.ts#L177)
+Defined in: [events.ts:177](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/events.ts#L177)
 
 ## Parameters
 

@@ -10,4 +10,4 @@
 const CLEAN_FORK_BOUNDARY_EVENTS: ReadonlySet<WorkflowEventType>;
 ```
 
-Defined in: [events.ts:151](https://github.com/hrbn/workflow-engine/blob/main/packages/protocol/src/events.ts#L151)
+Defined in: [events.ts:151](https://github.com/hrbn/chronograph/blob/main/packages/protocol/src/events.ts#L151)
