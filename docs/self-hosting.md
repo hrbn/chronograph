@@ -14,7 +14,7 @@ Chronograph enforces tenant isolation in PostgreSQL using `FORCE ROW LEVEL SECUR
 
 ### Managed AWS RDS PostgreSQL 17 (`NOBYPASSRLS`)
 
-Migrations `001`–`008` work out of the box with a non-superuser RDS master role (`CREATEROLE CREATEDB NOBYPASSRLS`):
+Migrations `001`–`009` work out of the box with a non-superuser RDS master role (`CREATEROLE CREATEDB NOBYPASSRLS`):
 
 - `001_roles_and_schema.sql` guards `BYPASSRLS` when the migrating role lacks `rolsuper`/`rolbypassrls`, creates `chronograph_api` and `chronograph_system` with `NOLOGIN` and no default password, and grants `chronograph_migrator` to `CURRENT_USER` before transferring schema ownership.
 - `008_service_auth.sql` scopes every `tenant_isolation_*` policy explicitly `TO chronograph_api` and adds `system_access_* TO chronograph_system` policies so `chronograph_system` works identically without `BYPASSRLS` and separate application roles using `startWorkflowInTx` never fail on non-UUID `app.tenant_id` GUCs.

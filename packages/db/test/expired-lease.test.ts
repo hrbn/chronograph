@@ -1,40 +1,45 @@
 import { describe, expect, it } from "vitest";
 import { resolveExpiredLease } from "../src/repositories/timers.js";
 
-const liveTask = {
+// WORKFLOW_TURN rows take the task_queue.max_attempts column default (migration 009).
+const liveTurn = {
+  task_type: "WORKFLOW_TURN",
   cancel_requested: false,
-  max_attempts: 3,
+  max_attempts: 10,
   runStatus: "RUNNING",
 } as const;
+const liveActivity = { ...liveTurn, task_type: "ACTIVITY", max_attempts: 3 } as const;
 
 describe("resolveExpiredLease", () => {
-  it("reclaims an expired WORKFLOW_TURN at and past max_attempts, so crashed workers never fail the run", () => {
-    for (const attempt of [1, 3, 4, 50]) {
-      expect(resolveExpiredLease({ ...liveTask, task_type: "WORKFLOW_TURN", attempt })).toBe("RECLAIM");
-      expect(
-        resolveExpiredLease({ ...liveTask, task_type: "WORKFLOW_TURN", attempt, runStatus: "SUSPENDED" }),
-      ).toBe("RECLAIM");
+  it("reclaims an expired WORKFLOW_TURN until its attempts are used up, then dead-letters it", () => {
+    for (const attempt of [1, 3, 4, 9]) {
+      expect(resolveExpiredLease({ ...liveTurn, attempt })).toBe("RECLAIM");
+      expect(resolveExpiredLease({ ...liveTurn, attempt, runStatus: "SUSPENDED" })).toBe("RECLAIM");
+    }
+    for (const attempt of [10, 11]) {
+      expect(resolveExpiredLease({ ...liveTurn, attempt })).toBe("DEAD_LETTER");
     }
   });
 
   it("reclaims an ACTIVITY below max_attempts and dead-letters it once attempts are used up", () => {
-    expect(resolveExpiredLease({ ...liveTask, task_type: "ACTIVITY", attempt: 2 })).toBe("RECLAIM");
-    expect(resolveExpiredLease({ ...liveTask, task_type: "ACTIVITY", attempt: 3 })).toBe("DEAD_LETTER");
+    expect(resolveExpiredLease({ ...liveActivity, attempt: 2 })).toBe("RECLAIM");
+    expect(resolveExpiredLease({ ...liveActivity, attempt: 3 })).toBe("DEAD_LETTER");
   });
 
   it("retires canceled tasks and tasks of terminal runs", () => {
-    for (const task_type of ["WORKFLOW_TURN", "ACTIVITY"] as const) {
-      expect(resolveExpiredLease({ ...liveTask, task_type, attempt: 1, cancel_requested: true })).toBe("RETIRE");
+    for (const task of [liveTurn, liveActivity]) {
+      expect(resolveExpiredLease({ ...task, attempt: 1, cancel_requested: true })).toBe("RETIRE");
       for (const runStatus of ["COMPLETED", "FAILED", "CANCELED", "CONTINUED_AS_NEW"] as const) {
-        expect(resolveExpiredLease({ ...liveTask, task_type, attempt: 1, runStatus })).toBe("RETIRE");
+        expect(resolveExpiredLease({ ...task, attempt: 1, runStatus })).toBe("RETIRE");
       }
     }
   });
 
   it("retires a turn on a quarantined run but keeps its in-flight activity", () => {
-    const quarantined = { ...liveTask, runStatus: "QUARANTINED_NONDETERMINISM" } as const;
-    expect(resolveExpiredLease({ ...quarantined, task_type: "WORKFLOW_TURN", attempt: 1 })).toBe("RETIRE");
-    expect(resolveExpiredLease({ ...quarantined, task_type: "ACTIVITY", attempt: 1 })).toBe("RECLAIM");
-    expect(resolveExpiredLease({ ...quarantined, task_type: "ACTIVITY", attempt: 3 })).toBe("DEAD_LETTER");
+    const runStatus = "QUARANTINED_NONDETERMINISM";
+    expect(resolveExpiredLease({ ...liveTurn, runStatus, attempt: 1 })).toBe("RETIRE");
+    expect(resolveExpiredLease({ ...liveTurn, runStatus, attempt: 10 })).toBe("RETIRE");
+    expect(resolveExpiredLease({ ...liveActivity, runStatus, attempt: 1 })).toBe("RECLAIM");
+    expect(resolveExpiredLease({ ...liveActivity, runStatus, attempt: 3 })).toBe("DEAD_LETTER");
   });
 });

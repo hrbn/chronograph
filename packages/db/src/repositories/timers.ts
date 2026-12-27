@@ -249,23 +249,26 @@ export async function sweepDueTimersBatch(
 
 export type ExpiredLeaseAction = "RETIRE" | "RECLAIM" | "DEAD_LETTER";
 
-/**
- * Decides what the reaper does with one expired lease.
- *
- * An expired lease means the holder crashed, stalled, or never received its claim response
- * (a SIGKILLed worker's open long-poll can still be handed tasks). For an ACTIVITY that counts
- * as a failed attempt under the activity's retry policy, and exhaustion is reported to the
- * workflow as ACTIVITY_FAILED. A WORKFLOW_TURN has no retry policy: dead-lettering it would
- * fail the whole run because workers crashed, so it is always reclaimed. `attempt` keeps
- * counting, so the retry backoff still grows for a turn that keeps killing its workers.
- */
-export function resolveExpiredLease(task: {
+type ExpiredLeaseTask = {
   task_type: TaskType;
   cancel_requested: boolean;
   attempt: number;
   max_attempts: number;
   runStatus: WorkflowRunStatus;
-}): ExpiredLeaseAction {
+};
+
+/**
+ * Decides what the reaper does with one expired lease.
+ *
+ * An expired lease means the holder crashed, stalled, or never received its claim response
+ * (a SIGKILLed worker's open long-poll can still be handed tasks). It counts as a failed attempt.
+ * The task is reclaimed until `attempt` reaches `max_attempts`, then dead-lettered. An ACTIVITY
+ * takes `max_attempts` from its retry policy, and exhaustion is reported to the workflow as
+ * ACTIVITY_FAILED. A WORKFLOW_TURN takes the column default, 10 (migration 009), which crashed
+ * workers alone should never reach, and exhaustion fails the run. `attempt` drives the retry
+ * backoff, so it grows for a task that keeps killing its workers.
+ */
+export function resolveExpiredLease(task: ExpiredLeaseTask): ExpiredLeaseAction {
   // Retire canceled tasks, tasks belonging to terminal runs, or stale WORKFLOW_TURN tasks on quarantined runs.
   // Preserve in-flight ACTIVITY tasks on QUARANTINED_NONDETERMINISM runs so unquarantine does not wedge.
   if (
@@ -275,7 +278,7 @@ export function resolveExpiredLease(task: {
   ) {
     return "RETIRE";
   }
-  if (task.task_type === "WORKFLOW_TURN" || task.attempt < task.max_attempts) {
+  if (task.attempt < task.max_attempts) {
     return "RECLAIM";
   }
   return "DEAD_LETTER";

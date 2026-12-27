@@ -1254,8 +1254,8 @@ describe("@hrbn/chronograph-db fencing, immutability, RLS, and forks (PostgreSQL
     ]);
     expect(zombieCheck.rows).toHaveLength(0);
 
-    // 4. Multi-task same-run lease expiry: WORKFLOW_TURN at max_attempts + exhausted ACTIVITY in same batch.
-    // The turn is reclaimed (crashed holders never fail a run); the activity is dead-lettered.
+    // 4. Multi-task same-run lease expiry: WORKFLOW_TURN past the old default of 3 attempts + exhausted ACTIVITY
+    // in the same batch. The turn has attempts left, so it is reclaimed, and the activity is dead-lettered.
     const multiStart = await startWorkflowRun(apiPool, {
       tenantId: tenantA,
       workflowName: "wf-multi-expire",
@@ -1309,9 +1309,9 @@ describe("@hrbn/chronograph-db fencing, immutability, RLS, and forks (PostgreSQL
     await adminPool.query(
       `INSERT INTO chronograph.task_queue (
          tenant_id, namespace, queue_name, queue_mode, task_type,
-         run_id, payload_json, status, lease_owner, leased_until, attempt, max_attempts
+         run_id, payload_json, status, lease_owner, leased_until, attempt
        ) VALUES ($1, 'default', 'q-multi-exp', 'live', 'WORKFLOW_TURN',
-                 $2, '{}'::jsonb, 'LEASED', 'w-multi', now() - interval '10 seconds', 3, 3)`,
+                 $2, '{}'::jsonb, 'LEASED', 'w-multi', now() - interval '10 seconds', 3)`,
       [tenantA, multiStart.runId],
     );
     await adminPool.query(

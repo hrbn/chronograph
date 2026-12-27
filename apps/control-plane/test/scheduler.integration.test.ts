@@ -5,6 +5,7 @@ import {
   claimTaskBatch,
   completeWorkflowTurn,
   createPgPool,
+  failTask,
   getWorkflowRun,
   listRunEvents,
   resolveApprovalDecision,
@@ -291,7 +292,7 @@ describe("Control Plane HA Scheduler (PostgreSQL 17)", () => {
     expect(run1Events.some((e) => e.eventType === "ACTIVITY_FAILED")).toBe(true);
   });
 
-  it("keeps reclaiming a WORKFLOW_TURN whose holders keep crashing, past max_attempts, without failing the run", async () => {
+  it("keeps reclaiming a WORKFLOW_TURN whose holders keep crashing, past the old limit of 3, without failing the run", async () => {
     const metrics = createChronographMetrics();
     const reaper = new LeaseReaper({ pool: systemPool, metrics });
 
@@ -314,12 +315,12 @@ describe("Control Plane HA Scheduler (PostgreSQL 17)", () => {
         }),
       );
 
-    // Each holder is SIGKILLed: its lease just expires. Go past the default max_attempts (3).
+    // Each holder is SIGKILLed: its lease just expires. Go past the old default max_attempts (3).
     const crashCount = 5;
     for (let crash = 1; crash <= crashCount; crash++) {
       const [turn] = await claimTurn(`crashed-turn-worker-${crash}`);
       expect(turn?.attempt).toBe(crash);
-      expect(turn?.maxAttempts).toBe(3);
+      expect(turn?.maxAttempts).toBe(10);
       await systemPool.query(
         "UPDATE chronograph.task_queue SET leased_until = now() - interval '5 seconds' WHERE id = $1",
         [turn!.id],
@@ -357,6 +358,108 @@ describe("Control Plane HA Scheduler (PostgreSQL 17)", () => {
     expect(finishedRun?.status).toBe("COMPLETED");
     const events = await withTenantTx(apiPool, tenantId, (c) => listRunEvents(c, runId));
     expect(events.some((e) => e.eventType === "WORKFLOW_FAILED")).toBe(false);
+  });
+
+  it("fails the run once a WORKFLOW_TURN has used up its max_attempts through expired leases", async () => {
+    const metrics = createChronographMetrics();
+    const reaper = new LeaseReaper({ pool: systemPool, metrics });
+
+    const start = await apiPool.query<{ run_id: string }>(
+      "SELECT run_id FROM chronograph.start_run_v1($1, 'default', 'payout', 'wf-turn-never-commits', 'q-turn-limit', 'idem-turn-limit', $2::jsonb, NULL)",
+      [tenantId, JSON.stringify(defaultPayloadCodec.encode({}))],
+    );
+    const runId = start.rows[0]!.run_id;
+    // Stand in for max_attempts - 1 earlier expiries, so the next claim is the last one allowed.
+    await systemPool.query(
+      "UPDATE chronograph.task_queue SET attempt = max_attempts - 1 WHERE run_id = $1 AND task_type = 'WORKFLOW_TURN'",
+      [runId],
+    );
+    const [turn] = await withTenantTx(apiPool, tenantId, (c) =>
+      claimTaskBatch(c, {
+        tenantId,
+        namespace: "default",
+        queueName: "q-turn-limit",
+        queueMode: "live",
+        taskType: "WORKFLOW_TURN",
+        limit: 1,
+        leaseDurationMs: 5_000,
+        workerId: "worker-that-never-commits",
+      }),
+    );
+    expect(turn?.maxAttempts).toBe(10);
+    expect(turn?.attempt).toBe(turn?.maxAttempts);
+    await systemPool.query(
+      "UPDATE chronograph.task_queue SET leased_until = now() - interval '5 seconds' WHERE id = $1",
+      [turn!.id],
+    );
+
+    const sweep = await reaper.runOnce();
+    expect(sweep).toEqual({ reclaimedCount: 0, deadLetteredCount: 1 });
+
+    const failedRun = await withTenantTx(apiPool, tenantId, (c) => getWorkflowRun(c, runId));
+    expect(failedRun?.status).toBe("FAILED");
+    const dlq = await systemPool.query<{ failure_reason: string }>(
+      "SELECT failure_reason FROM chronograph.dead_letter_tasks WHERE run_id = $1",
+      [runId],
+    );
+    expect(dlq.rows).toEqual([{ failure_reason: "LEASE_EXPIRED_EXHAUSTED" }]);
+    const events = await withTenantTx(apiPool, tenantId, (c) => listRunEvents(c, runId));
+    expect(events.some((e) => e.eventType === "WORKFLOW_FAILED")).toBe(true);
+  });
+
+  it("retries a WORKFLOW_TURN reported as a retryable failure, then fails the run with the reported error", async () => {
+    const start = await apiPool.query<{ run_id: string }>(
+      "SELECT run_id FROM chronograph.start_run_v1($1, 'default', 'payout', 'wf-turn-retryable', 'q-turn-retry', 'idem-turn-retry', $2::jsonb, NULL)",
+      [tenantId, JSON.stringify(defaultPayloadCodec.encode({}))],
+    );
+    const runId = start.rows[0]!.run_id;
+    // Stand in for max_attempts - 2 earlier attempts, so 2 claims are left.
+    await systemPool.query(
+      "UPDATE chronograph.task_queue SET attempt = max_attempts - 2 WHERE run_id = $1 AND task_type = 'WORKFLOW_TURN'",
+      [runId],
+    );
+    const error = { name: "Error", message: "unknown encryption key id", code: "WORKFLOW_TURN_ERROR", retryable: true };
+    const claimAndFail = async () => {
+      const [turn] = await withTenantTx(apiPool, tenantId, (c) =>
+        claimTaskBatch(c, {
+          tenantId,
+          namespace: "default",
+          queueName: "q-turn-retry",
+          queueMode: "live",
+          taskType: "WORKFLOW_TURN",
+          limit: 1,
+          leaseDurationMs: 5_000,
+          workerId: "worker-with-wrong-key",
+        }),
+      );
+      const res = await withTenantTx(apiPool, tenantId, (c) =>
+        failTask(c, turn!.id, { fenceToken: turn!.fenceToken, workerBuildId: "v1", error, retryable: true }),
+      );
+      return { turn: turn!, res };
+    };
+
+    const first = await claimAndFail();
+    expect(first.turn.attempt).toBe(first.turn.maxAttempts - 1);
+    expect(first.res).toMatchObject({ ok: true, deadLettered: false });
+    expect(first.res.retryAfterMs).toBeGreaterThan(0);
+    await systemPool.query(
+      "UPDATE chronograph.task_queue SET available_at = now() - interval '1 second' WHERE id = $1",
+      [first.turn.id],
+    );
+
+    const last = await claimAndFail();
+    expect(last.turn.attempt).toBe(last.turn.maxAttempts);
+    expect(last.res).toMatchObject({ ok: true, deadLettered: true });
+
+    const failedRun = await withTenantTx(apiPool, tenantId, (c) => getWorkflowRun(c, runId));
+    expect(failedRun?.status).toBe("FAILED");
+    const dlq = await systemPool.query<{ failure_reason: string; last_error: { message: string } }>(
+      "SELECT failure_reason, last_error FROM chronograph.dead_letter_tasks WHERE run_id = $1",
+      [runId],
+    );
+    expect(dlq.rows).toEqual([
+      { failure_reason: "MAX_ATTEMPTS_EXHAUSTED", last_error: expect.objectContaining({ message: "unknown encryption key id" }) },
+    ]);
   });
 
   it("coalesces a WORKFLOW_TURN for aged unconsumed pending_signals", async () => {
