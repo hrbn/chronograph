@@ -1,6 +1,6 @@
 {
   "name": "@hrbn/chronograph-sdk",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Strongly typed workflow and activity SDK plus PostgreSQL transactional ingress helpers",
   "license": "MIT",
   "repository": {
