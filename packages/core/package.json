@@ -1,6 +1,6 @@
 {
   "name": "@hrbn/chronograph-core",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Deterministic workflow replay engine, command context, and run diffing utilities",
   "license": "MIT",
   "repository": {

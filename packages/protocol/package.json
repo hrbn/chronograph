@@ -1,6 +1,6 @@
 {
   "name": "@hrbn/chronograph-protocol",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Wire schemas, payload codecs, workflow/event types, errors, and OpenTelemetry/Prometheus telemetry",
   "license": "MIT",
   "repository": {

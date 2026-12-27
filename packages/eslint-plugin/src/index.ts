@@ -4,7 +4,7 @@ import { noNondeterministicWorkflowApi } from "./rules/no-nondeterministic-workf
 export const chronographPlugin: ESLint.Plugin = {
   meta: {
     name: "@hrbn/chronograph-eslint-plugin",
-    version: "0.1.0",
+    version: "0.1.1",
   },
   rules: {
     "no-nondeterministic-workflow-api": noNondeterministicWorkflowApi,
