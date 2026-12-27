@@ -23,6 +23,15 @@ async function docker(args: string[]): Promise<string> {
   return stdout.trim();
 }
 
+async function dockerLogs(name: string, tail: string): Promise<string> {
+  const { stdout, stderr } = await execFileAsync("docker", ["logs", "--tail", tail, name], {
+    cwd: REPO_ROOT,
+    encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  return `${stdout}${stderr}`.trim();
+}
+
 async function waitForHttpOk(url: string, timeoutMs = 30_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   let lastErr: unknown;
@@ -57,6 +66,47 @@ async function waitForPostgres(connUri: string, timeoutMs = 30_000): Promise<voi
   throw new Error(`Timed out waiting for Postgres: ${String(lastErr)}`);
 }
 
+// Test-only audit of every task_queue transition (claim, reclaim, release, delete), so a failed run's
+// lease history can be read back after the fact. SECURITY DEFINER lets the api/system roles write it.
+const LEASE_AUDIT_SQL = `
+  CREATE SCHEMA chaos_audit;
+  CREATE TABLE chaos_audit.task_transitions (
+    id           BIGSERIAL PRIMARY KEY,
+    at           TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    op           TEXT NOT NULL,
+    task_id      BIGINT NOT NULL,
+    run_id       UUID NOT NULL,
+    task_type    TEXT NOT NULL,
+    old_status   TEXT,
+    new_status   TEXT,
+    lease_owner  TEXT,
+    attempt      INT NOT NULL,
+    max_attempts INT NOT NULL,
+    error_code   TEXT
+  );
+  CREATE FUNCTION chaos_audit.record_task_transition() RETURNS trigger
+  LANGUAGE plpgsql SECURITY DEFINER SET search_path = chaos_audit, pg_catalog AS $$
+  BEGIN
+    IF TG_OP = 'DELETE' THEN
+      INSERT INTO chaos_audit.task_transitions
+        (op, task_id, run_id, task_type, old_status, new_status, lease_owner, attempt, max_attempts, error_code)
+      VALUES ('DELETE', OLD.id, OLD.run_id, OLD.task_type, OLD.status, NULL, OLD.lease_owner,
+              OLD.attempt, OLD.max_attempts, OLD.last_error->>'code');
+      RETURN OLD;
+    END IF;
+    INSERT INTO chaos_audit.task_transitions
+      (op, task_id, run_id, task_type, old_status, new_status, lease_owner, attempt, max_attempts, error_code)
+    VALUES (TG_OP, NEW.id, NEW.run_id, NEW.task_type,
+            CASE WHEN TG_OP = 'UPDATE' THEN OLD.status END, NEW.status,
+            COALESCE(NEW.lease_owner, CASE WHEN TG_OP = 'UPDATE' THEN OLD.lease_owner END),
+            NEW.attempt, NEW.max_attempts, NEW.last_error->>'code');
+    RETURN NEW;
+  END $$;
+  CREATE TRIGGER chaos_task_transition_audit
+    AFTER INSERT OR UPDATE OF status, lease_owner, attempt OR DELETE ON chronograph.task_queue
+    FOR EACH ROW EXECUTE FUNCTION chaos_audit.record_task_transition();
+`;
+
 describe("Docker SIGKILL Failover Chaos Suite (100 concurrent workflows)", () => {
   const suffix = randomUUID().slice(0, 8);
   const networkName = `chronograph-chaos-${suffix}`;
@@ -75,6 +125,14 @@ describe("Docker SIGKILL Failover Chaos Suite (100 concurrent workflows)", () =>
   let tenantId = "";
   const schedulerContainers: string[] = [];
   const workerContainers: string[] = [];
+  // Postgres clock time of each SIGKILL, to spot tasks claimed in a dead worker's name.
+  const killedAt = new Map<string, Date>();
+
+  async function sigkill(name: string): Promise<void> {
+    await docker(["kill", "-s", "SIGKILL", name]);
+    const now = await adminPool.query<{ now: Date }>("SELECT clock_timestamp() AS now");
+    killedAt.set(name, now.rows[0]!.now);
+  }
 
   async function spawnScheduler(index: number): Promise<string> {
     const name = `chronograph-chaos-sched-${suffix}-${index}`;
@@ -167,6 +225,7 @@ describe("Docker SIGKILL Failover Chaos Suite (100 concurrent workflows)", () =>
 
     adminPool = createPgPool(hostPgUri, 5);
     await runMigrations(adminPool);
+    await adminPool.query(LEASE_AUDIT_SQL);
     await adminPool.query("ALTER ROLE chronograph_api WITH LOGIN PASSWORD 'api_pass'");
     await adminPool.query("ALTER ROLE chronograph_system WITH LOGIN PASSWORD 'sys_pass'");
 
@@ -236,6 +295,97 @@ describe("Docker SIGKILL Failover Chaos Suite (100 concurrent workflows)", () =>
     }
   }, 60_000);
 
+  // Printed on every run: how many leases of each task ended in expiry (holder SIGKILLed), and the worst case.
+  async function logLeaseExpirySummary(runIds: string[]): Promise<void> {
+    const res = await adminPool.query<{
+      task_type: string;
+      expiries: number;
+      tasks: number;
+    }>(
+      `WITH per_task AS (
+         SELECT task_id, task_type,
+                count(*) FILTER (WHERE old_status = 'LEASED' AND new_status = 'PENDING'
+                                   AND error_code = 'LEASE_EXPIRED')::int AS expiries
+         FROM chaos_audit.task_transitions
+         WHERE run_id = ANY($1::uuid[])
+         GROUP BY task_id, task_type
+       )
+       SELECT task_type, expiries, count(*)::int AS tasks
+       FROM per_task
+       WHERE expiries > 0
+       GROUP BY task_type, expiries
+       ORDER BY task_type, expiries`,
+      [runIds],
+    );
+    const exhausted = await adminPool.query<{ task_type: string; failure_reason: string; cnt: number }>(
+      `SELECT task_type, failure_reason, count(*)::int AS cnt
+       FROM chronograph.dead_letter_tasks
+       WHERE run_id = ANY($1::uuid[])
+       GROUP BY task_type, failure_reason`,
+      [runIds],
+    );
+    const kills = [...killedAt.entries()];
+    const postKillClaims = await adminPool.query<{ task_type: string; cnt: number; max_delay_ms: number }>(
+      `SELECT t.task_type, count(*)::int AS cnt,
+              max(extract(epoch FROM t.at - k.killed_at) * 1000)::int AS max_delay_ms
+       FROM chaos_audit.task_transitions t
+       JOIN unnest($2::text[], $3::timestamptz[]) AS k(owner, killed_at) ON k.owner = t.lease_owner
+       WHERE t.run_id = ANY($1::uuid[])
+         AND t.new_status = 'LEASED'
+         AND t.old_status = 'PENDING'
+         AND t.at > k.killed_at
+       GROUP BY t.task_type`,
+      [runIds, kills.map(([name]) => name), kills.map(([, at]) => at)],
+    );
+    console.error("Lease expiries per task (tasks reclaimed N times):", res.rows);
+    console.error("Claims committed for a worker after it was SIGKILLed:", postKillClaims.rows);
+    console.error("Dead-lettered tasks:", exhausted.rows);
+  }
+
+  async function dumpUnfinishedRuns(runIds: string[]): Promise<void> {
+    const unfinished = await adminPool.query<{
+      id: string;
+      workflow_id: string;
+      status: string;
+      error_json: unknown;
+    }>(
+      `SELECT id, workflow_id, status, error_json
+       FROM chronograph.workflow_runs
+       WHERE id = ANY($1::uuid[]) AND status <> 'COMPLETED'`,
+      [runIds],
+    );
+    for (const run of unfinished.rows) {
+      console.error(
+        `--- unfinished run ${run.id} (${run.workflow_id}) status=${run.status} ---\nerror_json:`,
+        JSON.stringify(run.error_json),
+      );
+      const events = await adminPool.query(
+        `SELECT seq, event_type, scheduled_seq, worker_build_id, created_at,
+                CASE WHEN event_type IN ('ACTIVITY_FAILED', 'WORKFLOW_FAILED') THEN payload_json END AS failure_payload
+         FROM chronograph.workflow_events
+         WHERE run_id = $1
+         ORDER BY seq`,
+        [run.id],
+      );
+      console.error("events:", JSON.stringify(events.rows, null, 1));
+      const dlq = await adminPool.query(
+        `SELECT original_task_id, task_type, activity_name, attempt, max_attempts, failure_reason, last_error, failed_at
+         FROM chronograph.dead_letter_tasks
+         WHERE run_id = $1`,
+        [run.id],
+      );
+      console.error("dead_letter_tasks:", JSON.stringify(dlq.rows, null, 1));
+      const transitions = await adminPool.query(
+        `SELECT at, op, task_id, task_type, old_status, new_status, lease_owner, attempt, max_attempts, error_code
+         FROM chaos_audit.task_transitions
+         WHERE run_id = $1
+         ORDER BY id`,
+        [run.id],
+      );
+      console.error("task transitions:", JSON.stringify(transitions.rows, null, 1));
+    }
+  }
+
   it("completes 100 concurrent multi-step workflows with 0 duplicates and bounded recovery across 10+ SIGKILLs", async () => {
     // Launch 100 concurrent vendor-payout workflows (3 activities each: parallel fetch+sanctions, then disburse)
     const runIds = await Promise.all(
@@ -281,13 +431,13 @@ describe("Docker SIGKILL Failover Chaos Suite (100 concurrent workflows)", () =>
       if (k === 3 || k === 7) {
         const victimIdx = k % schedulerContainers.length;
         const victim = schedulerContainers[victimIdx]!;
-        await docker(["kill", "-s", "SIGKILL", victim]);
+        await sigkill(victim);
         sigkillCount += 1;
         schedulerContainers[victimIdx] = await spawnScheduler(nextSchedIdx++);
       } else {
         const victimIdx = k % workerContainers.length;
         const victim = workerContainers[victimIdx]!;
-        await docker(["kill", "-s", "SIGKILL", victim]);
+        await sigkill(victim);
         sigkillCount += 1;
         workerContainers[victimIdx] = await spawnWorker(nextWorkerIdx++);
       }
@@ -333,7 +483,7 @@ describe("Docker SIGKILL Failover Chaos Suite (100 concurrent workflows)", () =>
       if (leased.rows[0]?.lease_owner) {
         const owner = leased.rows[0].lease_owner;
         try {
-          await docker(["kill", "-s", "SIGKILL", owner]);
+          await sigkill(owner);
           killedOwnerAtMs = Date.now();
           sigkillCount += 1;
           const idx = workerContainers.indexOf(owner);
@@ -398,11 +548,15 @@ describe("Docker SIGKILL Failover Chaos Suite (100 concurrent workflows)", () =>
     const completedCount = Number(
       finalStatuses.rows.find((r) => r.status === "COMPLETED")?.cnt ?? "0",
     );
+    await logLeaseExpirySummary(allRunIds);
     if (completedCount !== allRunIds.length) {
       console.error("Final run statuses:", finalStatuses.rows);
-      for (const name of [cpName, ...workerContainers.slice(0, 1), ...schedulerContainers.slice(0, 1)]) {
+      await dumpUnfinishedRuns(allRunIds);
+      // Killed containers still exist (stopped), so their logs are readable too.
+      for (const name of createdContainers) {
         try {
-          console.error(`--- logs(${name}) ---\n`, await docker(["logs", "--tail", "30", name]));
+          const tail = name === pgName ? "50" : "200";
+          console.error(`--- logs(${name}) ---\n`, await dockerLogs(name, tail));
         } catch {
           // ignore
         }
