@@ -191,7 +191,7 @@ describe("Control Plane HA Scheduler (PostgreSQL 17)", () => {
     expect(events.some((e) => e.eventType === "SIGNAL_TIMED_OUT")).toBe(true);
   });
 
-  it("reclaims expired activity leases, moves exhausted activities to DLQ + ACTIVITY_FAILED, and fails exhausted WORKFLOW_TURN runs", async () => {
+  it("reclaims expired activity leases, and moves exhausted activities to DLQ + ACTIVITY_FAILED", async () => {
     const metrics = createChronographMetrics();
     const reaper = new LeaseReaper({ pool: systemPool, metrics });
 
@@ -289,40 +289,74 @@ describe("Control Plane HA Scheduler (PostgreSQL 17)", () => {
     expect(dlqRows.rows).toHaveLength(1);
     const run1Events = await withTenantTx(apiPool, tenantId, (c) => listRunEvents(c, run1Id));
     expect(run1Events.some((e) => e.eventType === "ACTIVITY_FAILED")).toBe(true);
+  });
 
-    // 2. WORKFLOW_TURN exhaustion -> marks run FAILED + appends WORKFLOW_FAILED
-    const start2 = await apiPool.query<{ run_id: string }>(
-      "SELECT run_id FROM chronograph.start_run_v1($1, 'default', 'payout', 'wf-turn-exhaust', 'q-exhaust', 'idem-exhaust', $2::jsonb, NULL)",
+  it("keeps reclaiming a WORKFLOW_TURN whose holders keep crashing, past max_attempts, without failing the run", async () => {
+    const metrics = createChronographMetrics();
+    const reaper = new LeaseReaper({ pool: systemPool, metrics });
+
+    const start = await apiPool.query<{ run_id: string }>(
+      "SELECT run_id FROM chronograph.start_run_v1($1, 'default', 'payout', 'wf-turn-crashes', 'q-turn-crash', 'idem-turn-crash', $2::jsonb, NULL)",
       [tenantId, JSON.stringify(defaultPayloadCodec.encode({}))],
     );
-    const run2Id = start2.rows[0]!.run_id;
-    await systemPool.query(
-      "UPDATE chronograph.task_queue SET max_attempts = 1 WHERE run_id = $1 AND task_type = 'WORKFLOW_TURN'",
-      [run2Id],
-    );
-    const [turn2] = await withTenantTx(apiPool, tenantId, (c) =>
-      claimTaskBatch(c, {
-        tenantId,
-        namespace: "default",
-        queueName: "q-exhaust",
-        queueMode: "live",
+    const runId = start.rows[0]!.run_id;
+    const claimTurn = (workerId: string) =>
+      withTenantTx(apiPool, tenantId, (c) =>
+        claimTaskBatch(c, {
+          tenantId,
+          namespace: "default",
+          queueName: "q-turn-crash",
+          queueMode: "live",
+          taskType: "WORKFLOW_TURN",
+          limit: 1,
+          leaseDurationMs: 5_000,
+          workerId,
+        }),
+      );
+
+    // Each holder is SIGKILLed: its lease just expires. Go past the default max_attempts (3).
+    const crashCount = 5;
+    for (let crash = 1; crash <= crashCount; crash++) {
+      const [turn] = await claimTurn(`crashed-turn-worker-${crash}`);
+      expect(turn?.attempt).toBe(crash);
+      expect(turn?.maxAttempts).toBe(3);
+      await systemPool.query(
+        "UPDATE chronograph.task_queue SET leased_until = now() - interval '5 seconds' WHERE id = $1",
+        [turn!.id],
+      );
+      const sweep = await reaper.runOnce();
+      expect(sweep).toEqual({ reclaimedCount: 1, deadLetteredCount: 0 });
+      await systemPool.query(
+        "UPDATE chronograph.task_queue SET available_at = now() - interval '1 second' WHERE id = $1",
+        [turn!.id],
+      );
+    }
+
+    const runAfterCrashes = await withTenantTx(apiPool, tenantId, (c) => getWorkflowRun(c, runId));
+    expect(runAfterCrashes?.status).toBe("RUNNING");
+    const dlq = await systemPool.query("SELECT 1 FROM chronograph.dead_letter_tasks WHERE run_id = $1", [runId]);
+    expect(dlq.rows).toHaveLength(0);
+
+    // A live worker then claims the same turn and finishes the run.
+    const [survivorTurn] = await claimTurn("surviving-worker");
+    expect(survivorTurn?.attempt).toBe(crashCount + 1);
+    const commit = await withTenantTx(apiPool, tenantId, (c) =>
+      completeWorkflowTurn(c, survivorTurn!.id, {
         taskType: "WORKFLOW_TURN",
-        limit: 1,
-        leaseDurationMs: 5_000,
-        workerId: "crashed-turn-worker",
+        fenceToken: survivorTurn!.fenceToken,
+        expectedLastSeq: survivorTurn!.lastSeq,
+        workerBuildId: "v1",
+        outcome: "COMPLETE",
+        hasRaceResolution: false,
+        commands: [],
+        output: defaultPayloadCodec.encode({ ok: true }),
       }),
     );
-    await systemPool.query(
-      "UPDATE chronograph.task_queue SET leased_until = now() - interval '5 seconds' WHERE id = $1",
-      [turn2!.id],
-    );
-    const sweep3 = await reaper.runOnce();
-    expect(sweep3.deadLetteredCount).toBe(1);
-
-    const failedRun = await withTenantTx(apiPool, tenantId, (c) => getWorkflowRun(c, run2Id));
-    expect(failedRun?.status).toBe("FAILED");
-    const run2Events = await withTenantTx(apiPool, tenantId, (c) => listRunEvents(c, run2Id));
-    expect(run2Events.some((e) => e.eventType === "WORKFLOW_FAILED")).toBe(true);
+    expect(commit.ok).toBe(true);
+    const finishedRun = await withTenantTx(apiPool, tenantId, (c) => getWorkflowRun(c, runId));
+    expect(finishedRun?.status).toBe("COMPLETED");
+    const events = await withTenantTx(apiPool, tenantId, (c) => listRunEvents(c, runId));
+    expect(events.some((e) => e.eventType === "WORKFLOW_FAILED")).toBe(false);
   });
 
   it("coalesces a WORKFLOW_TURN for aged unconsumed pending_signals", async () => {

@@ -1254,7 +1254,8 @@ describe("@hrbn/chronograph-db fencing, immutability, RLS, and forks (PostgreSQL
     ]);
     expect(zombieCheck.rows).toHaveLength(0);
 
-    // 4. Multi-task same-run lease expiry: exhausted WORKFLOW_TURN + expired ACTIVITY in same batch
+    // 4. Multi-task same-run lease expiry: WORKFLOW_TURN at max_attempts + exhausted ACTIVITY in same batch.
+    // The turn is reclaimed (crashed holders never fail a run); the activity is dead-lettered.
     const multiStart = await startWorkflowRun(apiPool, {
       tenantId: tenantA,
       workflowName: "wf-multi-expire",
@@ -1317,15 +1318,23 @@ describe("@hrbn/chronograph-db fencing, immutability, RLS, and forks (PostgreSQL
       "UPDATE chronograph.task_queue SET leased_until = now() - interval '5 seconds', attempt = 2, max_attempts = 2 WHERE id = $1",
       [mAct!.id],
     );
-    await sweepExpiredLeasesBatch(systemPool, 100);
+    const multiSweep = await sweepExpiredLeasesBatch(systemPool, 100);
+    expect(multiSweep.reclaimedCount).toBe(1);
+    expect(multiSweep.deadLetteredCount).toBe(1);
     const multiEvents = await withTenantTx(apiPool, tenantA, (c) => listRunEvents(c, multiStart.runId, 0));
-    expect(multiEvents.some((e) => e.eventType === "WORKFLOW_FAILED")).toBe(true);
-    expect(multiEvents.some((e) => e.eventType === "ACTIVITY_FAILED")).toBe(false);
-    const remainingMultiTasks = await adminPool.query(
-      "SELECT id FROM chronograph.task_queue WHERE run_id = $1",
+    expect(multiEvents.some((e) => e.eventType === "WORKFLOW_FAILED")).toBe(false);
+    expect(multiEvents.filter((e) => e.eventType === "ACTIVITY_FAILED")).toHaveLength(1);
+    const remainingMultiTasks = await adminPool.query<{ task_type: string; status: string }>(
+      "SELECT task_type, status FROM chronograph.task_queue WHERE run_id = $1",
       [multiStart.runId],
     );
-    expect(remainingMultiTasks.rows).toHaveLength(0);
+    expect(remainingMultiTasks.rows).toEqual([{ task_type: "WORKFLOW_TURN", status: "PENDING" }]);
+    const multiRun = await adminPool.query<{ status: string; has_pending_events: boolean }>(
+      "SELECT status, has_pending_events FROM chronograph.workflow_runs WHERE id = $1",
+      [multiStart.runId],
+    );
+    // ACTIVITY_FAILED could not coalesce a new turn (one is already queued), so it is flagged instead.
+    expect(multiRun.rows[0]).toEqual({ status: "SUSPENDED", has_pending_events: true });
 
     // 5. Quarantined run preserves in-flight activity completion and deferred timer until unquarantine
     const qrStart = await startWorkflowRun(apiPool, {
