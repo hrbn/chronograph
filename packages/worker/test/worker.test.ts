@@ -5,6 +5,7 @@ import {
   type ClaimedTask,
   type CompleteActivityRequest,
   type FailTaskRequest,
+  type PayloadCodec,
 } from "@hrbn/chronograph-protocol";
 import { defineActivity, defineWorkflow } from "@hrbn/chronograph-sdk";
 import { ChronographWorker, executeActivityTask, type WorkerTransport } from "../src/index.js";
@@ -635,5 +636,162 @@ describe("@hrbn/chronograph-worker", () => {
     await execPromise;
     expect(drainTransport.completeTask).not.toHaveBeenCalled();
     expect(drainTransport.failTask).not.toHaveBeenCalled();
+  });
+
+  describe("WORKFLOW_TURN failures that are not crashes", () => {
+    const greet = defineWorkflow({
+      name: "wf-greet",
+      queue: "payments",
+      input: z.object({}),
+      async run() {
+        return { greeted: true };
+      },
+    });
+
+    function startedEvents(runId: string) {
+      return {
+        runId,
+        events: [
+          {
+            runId,
+            seq: 1,
+            tenantId: "t1",
+            eventType: "WORKFLOW_STARTED" as const,
+            commandId: null,
+            scheduledSeq: null,
+            workerBuildId: "v1",
+            payload: {
+              workflowName: "wf-greet",
+              workflowId: "wf-greet-1",
+              queueName: "payments",
+              input: defaultPayloadCodec.encode({}),
+            },
+            traceContext: null,
+            createdAt: "2026-12-27T00:00:00.000Z",
+          },
+        ],
+      };
+    }
+
+    async function runOneTurn(
+      overrides: Partial<WorkerTransport>,
+      codec?: PayloadCodec,
+    ): Promise<{ transport: WorkerTransport; errors: unknown[] }> {
+      let claimed = false;
+      const errors: unknown[] = [];
+      const transport = makeMockTransport({
+        claimTasks: vi.fn(async (req) => {
+          if (claimed || req.taskType !== "WORKFLOW_TURN") {
+            await new Promise((r) => setTimeout(r, 20));
+            return { tasks: [] };
+          }
+          claimed = true;
+          return {
+            tasks: [
+              makeActivityTask({ id: "201", runId: "run-turn", taskType: "WORKFLOW_TURN", workflowName: "wf-greet", fenceToken: "7" }),
+            ],
+          };
+        }),
+        getRunEvents: vi.fn(async (runId) => startedEvents(runId)),
+        ...overrides,
+      });
+      const worker = new ChronographWorker({
+        transport,
+        queueName: "payments",
+        queueMode: "live",
+        workerBuildId: "v1",
+        workflows: [greet],
+        pollWaitMs: 20,
+        drainTimeoutMs: 1_000,
+        onError: (err) => errors.push(err),
+        ...(codec ? { codec } : {}),
+      });
+      worker.start();
+      await new Promise((r) => setTimeout(r, 120));
+      await worker.stop();
+      return { transport, errors };
+    }
+
+    it("reports a failed history read as a retryable failure, so the turn is retried with backoff", async () => {
+      const { transport, errors } = await runOneTurn({
+        getRunEvents: vi.fn(async () => {
+          throw new Error("getRunEvents(run-turn) failed with status 503");
+        }),
+      });
+
+      expect(transport.completeTask).not.toHaveBeenCalled();
+      expect(transport.failTask).toHaveBeenCalledTimes(1);
+      expect(transport.failTask).toHaveBeenCalledWith("201", {
+        fenceToken: "7",
+        workerBuildId: "v1",
+        retryable: true,
+        error: expect.objectContaining({
+          code: "WORKFLOW_TURN_ERROR",
+          message: "getRunEvents(run-turn) failed with status 503",
+        }),
+      });
+      expect(errors).toEqual([expect.objectContaining({ message: "getRunEvents(run-turn) failed with status 503" })]);
+    });
+
+    it("reports a codec that throws decoding the workflow input as a retryable failure", async () => {
+      const brokenCodec: PayloadCodec = {
+        encode: (value) => defaultPayloadCodec.encode(value),
+        decode: () => {
+          throw new Error("unknown encryption key id");
+        },
+      };
+      const { transport } = await runOneTurn({}, brokenCodec);
+
+      expect(transport.completeTask).not.toHaveBeenCalled();
+      expect(transport.failTask).toHaveBeenCalledWith(
+        "201",
+        expect.objectContaining({
+          retryable: true,
+          error: expect.objectContaining({ message: "unknown encryption key id" }),
+        }),
+      );
+    });
+
+    it("reports a commit the control plane rejects as a retryable failure that names the status", async () => {
+      const { transport } = await runOneTurn({
+        completeTask: vi.fn(async () => ({ status: 500, body: { error: "Internal Server Error" } })),
+      });
+
+      expect(transport.completeTask).toHaveBeenCalledWith("201", expect.objectContaining({ outcome: "COMPLETE" }));
+      expect(transport.failTask).toHaveBeenCalledWith(
+        "201",
+        expect.objectContaining({
+          retryable: true,
+          error: expect.objectContaining({
+            message: "Control plane rejected the COMPLETE commit of turn 201 with status 500: Internal Server Error",
+          }),
+        }),
+      );
+    });
+
+    it("reports nothing when the commit gets 409, because another worker holds the turn", async () => {
+      const { transport, errors } = await runOneTurn({
+        completeTask: vi.fn(async () => ({ status: 409, body: { error: "FENCE_MISMATCH" } })),
+      });
+
+      expect(transport.completeTask).toHaveBeenCalledTimes(1);
+      expect(transport.failTask).not.toHaveBeenCalled();
+      expect(errors).toEqual([]);
+    });
+
+    it("passes an error to onError when the failure report itself is rejected", async () => {
+      const { transport, errors } = await runOneTurn({
+        getRunEvents: vi.fn(async () => {
+          throw new Error("getRunEvents(run-turn) failed with status 503");
+        }),
+        failTask: vi.fn(async () => ({ status: 400 })),
+      });
+
+      expect(transport.failTask).toHaveBeenCalledTimes(1);
+      expect(errors).toEqual([
+        expect.objectContaining({ message: "Control plane rejected the failure report of turn 201 with status 400" }),
+        expect.objectContaining({ message: "getRunEvents(run-turn) failed with status 503" }),
+      ]);
+    });
   });
 });

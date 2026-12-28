@@ -5,6 +5,7 @@ import {
   NonRetryableError,
   toSerializedErrorEnvelope,
   type ClaimedTask,
+  type CompleteTurnRequest,
   type PayloadCodec,
   type QueueMode,
   type TaskType,
@@ -242,6 +243,19 @@ export class ChronographWorker {
       return;
     }
 
+    try {
+      await this.executeWorkflowTurn(task, workflow);
+    } catch (err) {
+      await this.failTurnForRetry(task, err);
+      throw err;
+    }
+  }
+
+  /**
+   * Replays one turn and commits its outcome. Throws if the history cannot be read or decoded,
+   * the replay itself throws, or the control plane rejects the commit.
+   */
+  private async executeWorkflowTurn(task: ClaimedTask, workflow: AnyWorkflowDefinition): Promise<void> {
     const { events } = await this.transport.getRunEvents(task.runId);
     const startedEvent = events.find((e) => e.eventType === "WORKFLOW_STARTED");
     const input =
@@ -274,7 +288,7 @@ export class ChronographWorker {
 
     switch (result.kind) {
       case "QUARANTINE":
-        await this.transport.completeTask(task.id, {
+        await this.commitTurn(task.id, {
           ...baseTurnComplete,
           outcome: "QUARANTINE",
           commands: [],
@@ -287,7 +301,7 @@ export class ChronographWorker {
         try {
           encodedOutput = this.codec.encode(result.output);
         } catch (err) {
-          await this.transport.completeTask(task.id, {
+          await this.commitTurn(task.id, {
             ...baseTurnComplete,
             outcome: "FAIL",
             commands: result.commands,
@@ -296,7 +310,7 @@ export class ChronographWorker {
           });
           return;
         }
-        await this.transport.completeTask(task.id, {
+        await this.commitTurn(task.id, {
           ...baseTurnComplete,
           outcome: "COMPLETE",
           commands: result.commands,
@@ -310,7 +324,7 @@ export class ChronographWorker {
         try {
           encodedNextInput = this.codec.encode(result.nextInput);
         } catch (err) {
-          await this.transport.completeTask(task.id, {
+          await this.commitTurn(task.id, {
             ...baseTurnComplete,
             outcome: "FAIL",
             commands: result.commands,
@@ -319,7 +333,7 @@ export class ChronographWorker {
           });
           return;
         }
-        await this.transport.completeTask(task.id, {
+        await this.commitTurn(task.id, {
           ...baseTurnComplete,
           outcome: "CONTINUE_AS_NEW",
           commands: result.commands,
@@ -329,7 +343,7 @@ export class ChronographWorker {
         return;
       }
       case "FAIL":
-        await this.transport.completeTask(task.id, {
+        await this.commitTurn(task.id, {
           ...baseTurnComplete,
           outcome: "FAIL",
           commands: result.commands,
@@ -338,7 +352,7 @@ export class ChronographWorker {
         });
         return;
       case "SUSPEND":
-        await this.transport.completeTask(task.id, {
+        await this.commitTurn(task.id, {
           ...baseTurnComplete,
           outcome: "SUSPEND",
           commands: result.commands,
@@ -347,4 +361,44 @@ export class ChronographWorker {
         return;
     }
   }
+
+  private async commitTurn(taskId: string, req: CompleteTurnRequest): Promise<void> {
+    const res = await this.transport.completeTask(taskId, req);
+    // 409: the lease was lost and another worker holds the turn, so there is nothing to report.
+    if ((res.status >= 200 && res.status < 300) || res.status === 409) return;
+    const reason = describeRejection(res.body);
+    throw new Error(
+      `Control plane rejected the ${req.outcome} commit of turn ${taskId} with status ${res.status}${reason ? `: ${reason}` : ""}`,
+    );
+  }
+
+  /**
+   * Reports a turn that threw as a retryable failure. The control plane retries it after a
+   * backoff until its max_attempts are used up, and then fails the run with this error. Without
+   * the report the lease would expire, and the run would fail with LEASE_EXPIRED_EXHAUSTED.
+   */
+  private async failTurnForRetry(task: ClaimedTask, err: unknown): Promise<void> {
+    const { envelope, retryable } = toSerializedErrorEnvelope(err, "WORKFLOW_TURN_ERROR", true);
+    // If the report fails, the lease expires instead, and the lease reaper retries the turn.
+    try {
+      const res = await this.transport.failTask(task.id, {
+        fenceToken: task.fenceToken,
+        workerBuildId: this.workerBuildId,
+        error: envelope,
+        retryable,
+      });
+      if ((res.status < 200 || res.status >= 300) && res.status !== 409) {
+        this.onError(new Error(`Control plane rejected the failure report of turn ${task.id} with status ${res.status}`));
+      }
+    } catch (failErr) {
+      this.onError(failErr);
+    }
+  }
+}
+
+function describeRejection(body: unknown): string | undefined {
+  if (typeof body === "object" && body !== null && "error" in body && typeof body.error === "string") {
+    return body.error;
+  }
+  return undefined;
 }

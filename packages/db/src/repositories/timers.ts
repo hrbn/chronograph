@@ -247,6 +247,43 @@ export async function sweepDueTimersBatch(
   });
 }
 
+export type ExpiredLeaseAction = "RETIRE" | "RECLAIM" | "DEAD_LETTER";
+
+type ExpiredLeaseTask = {
+  task_type: TaskType;
+  cancel_requested: boolean;
+  attempt: number;
+  max_attempts: number;
+  runStatus: WorkflowRunStatus;
+};
+
+/**
+ * Decides what the reaper does with one expired lease.
+ *
+ * An expired lease means the holder crashed, stalled, or never received its claim response
+ * (a SIGKILLed worker's open long-poll can still be handed tasks). It counts as a failed attempt.
+ * The task is reclaimed until `attempt` reaches `max_attempts`, then dead-lettered. An ACTIVITY
+ * takes `max_attempts` from its retry policy, and exhaustion is reported to the workflow as
+ * ACTIVITY_FAILED. A WORKFLOW_TURN takes the column default, 10 (migration 009), which crashed
+ * workers alone should never reach, and exhaustion fails the run. `attempt` drives the retry
+ * backoff, so it grows for a task that keeps killing its workers.
+ */
+export function resolveExpiredLease(task: ExpiredLeaseTask): ExpiredLeaseAction {
+  // Retire canceled tasks, tasks belonging to terminal runs, or stale WORKFLOW_TURN tasks on quarantined runs.
+  // Preserve in-flight ACTIVITY tasks on QUARANTINED_NONDETERMINISM runs so unquarantine does not wedge.
+  if (
+    task.cancel_requested ||
+    isTerminalStatus(task.runStatus) ||
+    (!isRunnableStatus(task.runStatus) && task.task_type !== "ACTIVITY")
+  ) {
+    return "RETIRE";
+  }
+  if (task.attempt < task.max_attempts) {
+    return "RECLAIM";
+  }
+  return "DEAD_LETTER";
+}
+
 /**
  * Two-phase lock-order-safe expired lease reaper:
  *   Phase A: unlocked candidate scan for expired LEASED tasks.
@@ -340,7 +377,7 @@ export async function sweepExpiredLeasesBatch(
     }
 
     // 5. Re-lock and re-verify expired task_queue rows in canonical order
-    // (WORKFLOW_TURN before ACTIVITY within each run so exhausted turn failures suppress stale ACTIVITY_FAILED)
+    // (WORKFLOW_TURN before ACTIVITY within each run, for a deterministic per-run processing order)
     const tasksRes = await client.query<
       DeadLetterTaskRowLike & { run_id: string; cancel_requested: boolean; lease_owner: string | null }
     >(
@@ -360,14 +397,12 @@ export async function sweepExpiredLeasesBatch(
     for (const task of tasksRes.rows) {
       const run = lockedRunMap.get(task.run_id)!;
       const isRunnable = isRunnableStatus(run.status);
-      const isTerminal = isTerminalStatus(run.status);
-      // Retire canceled tasks, tasks belonging to terminal runs, or stale WORKFLOW_TURN tasks on quarantined runs.
-      // Preserve in-flight ACTIVITY tasks on QUARANTINED_NONDETERMINISM runs so unquarantine does not wedge.
-      if (task.cancel_requested || isTerminal || (!isRunnable && task.task_type !== "ACTIVITY")) {
+      const action = resolveExpiredLease({ ...task, runStatus: run.status });
+      if (action === "RETIRE") {
         await client.query("DELETE FROM chronograph.task_queue WHERE id = $1", [task.id]);
         continue;
       }
-      if (task.attempt < task.max_attempts) {
+      if (action === "RECLAIM") {
         const backoffMs = computeRetryBackoffMs(task.attempt);
         await client.query(
           `UPDATE chronograph.task_queue
